@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Veil</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <span class="logo" aria-hidden="true"></span>
+    <div class="title">
+      <strong>Veil</strong>
+      <span id="profileName">—</span>
+    </div>
+    <label class="switch" title="Enable / disable spoofing">
+      <input type="checkbox" id="enabled" />
+      <span class="track"><span class="knob"></span></span>
+    </label>
+  </header>
+
+  <section class="net">
+    <div class="row"><span>Network identity</span><b id="netId">—</b></div>
+    <div class="row"><span>IP exposure</span><b id="ipState">—</b></div>
+  </section>
+
+  <section class="block">
+    <label for="preset">Profile</label>
+    <select id="preset"></select>
+    <div class="btnrow">
+      <button class="btn" id="btnRandom">Randomize</button>
+      <button class="btn" id="btnMatch">Match device</button>
+    </div>
+  </section>
+
+  <section class="block">
+    <label class="check">
+      <input type="checkbox" id="siteOnly" />
+      <span>Use this profile on <b id="siteHost">this site</b> only</span>
+    </label>
+  </section>
+
+  <footer>
+    <button class="link" id="btnOptions">Settings</button>
+    <button class="link" id="btnTest">Test page</button>
+    <button class="link" id="btnReload">Reload tab</button>
+  </footer>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

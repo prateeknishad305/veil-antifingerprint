@@ -1,0 +1,12 @@
+# build output — regenerate with ./scripts/build.sh
+dist/
+
+# editor / OS noise
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# node
+node_modules/
+npm-debug.log*

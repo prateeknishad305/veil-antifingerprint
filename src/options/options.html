@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Veil — device privacy</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>Veil</h1>
+        <p class="sub">Device fingerprint &amp; IP privacy — everything stays on this machine</p>
+      </div>
+    </div>
+    <div class="topactions">
+      <label class="switch" title="Master switch">
+        <input type="checkbox" id="masterEnabled" />
+        <span class="track"><span class="knob"></span></span>
+        <span class="switchlabel" id="masterLabel">Enabled</span>
+      </label>
+      <button class="btn ghost" id="btnTest">Open test page</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="statusbar">
+      <div><span class="label">Active profile</span><strong id="statusProfile">—</strong></div>
+      <div><span class="label">Network identity</span><strong id="statusNet">—</strong></div>
+      <div><span class="label">Last applied</span><strong id="statusApplied">—</strong></div>
+      <button class="btn" id="btnApply">Apply now</button>
+    </div>
+    <div class="statuserror" id="statusError"></div>
+
+    <section class="card">
+      <h2>Profile</h2>
+      <div class="grid">
+        <label>Preset
+          <select id="presetSelect"></select>
+        </label>
+        <label>Name
+          <input type="text" id="profileName" />
+        </label>
+        <label>Browser
+          <select id="browser">
+            <option value="chrome">Chrome</option>
+            <option value="edge">Edge</option>
+            <option value="brave">Brave</option>
+            <option value="safari">Safari</option>
+            <option value="firefox">Firefox</option>
+          </select>
+        </label>
+        <label>Operating system
+          <select id="os">
+            <option value="windows">Windows</option>
+            <option value="macos">macOS</option>
+            <option value="linux">Linux</option>
+            <option value="android">Android</option>
+            <option value="ios">iOS</option>
+          </select>
+        </label>
+        <label>Device model (mobile / UA-CH)
+          <input type="text" id="model" placeholder="Pixel 9" />
+        </label>
+      </div>
+      <div class="row">
+        <button class="btn" id="btnMatch">Match this device</button>
+        <button class="btn" id="btnRandom">Randomize</button>
+        <button class="btn ghost" id="btnExport">Export JSON</button>
+        <button class="btn ghost" id="btnImport">Import JSON</button>
+        <input type="file" id="fileImport" accept="application/json" hidden />
+        <span class="hint">"Match this device" keeps your real screen size, CPU count and timezone — the safest anti-fingerprinting baseline.</span>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Identity strings</h2>
+      <div class="grid wide">
+        <label class="span2">User agent — sent in the HTTP header and returned by <code>navigator.userAgent</code>
+          <input type="text" id="ua" />
+        </label>
+        <label>Sec-CH-UA
+          <input type="text" id="secChUa" />
+        </label>
+        <label>Client-hint platform
+          <input type="text" id="chPlatform" />
+        </label>
+        <label>Client-hint model
+          <input type="text" id="chModel" />
+        </label>
+        <label>Client-hint platform version
+          <input type="text" id="chPlatformVersion" />
+        </label>
+      </div>
+      <p class="hint">The HTTP header and the JavaScript value are generated from the same profile, so they can never disagree.</p>
+    </section>
+
+    <section class="card">
+      <h2>Screen &amp; hardware</h2>
+      <div class="grid">
+        <label>Screen width<input type="number" id="screenWidth" /></label>
+        <label>Screen height<input type="number" id="screenHeight" /></label>
+        <label>Available width<input type="number" id="screenAvailWidth" /></label>
+        <label>Available height<input type="number" id="screenAvailHeight" /></label>
+        <label>Device pixel ratio<input type="number" id="dpr" step="0.001" /></label>
+        <label>CPU cores<input type="number" id="cores" /></label>
+        <label>Device memory (GB)<input type="number" id="mem" step="0.25" /></label>
+        <label>Max touch points<input type="number" id="touch" /></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Locale &amp; location</h2>
+      <div class="grid">
+        <label>Language<input type="text" id="language" placeholder="en-US" /></label>
+        <label>Languages (comma separated)<input type="text" id="languages" placeholder="en-US, en" /></label>
+        <label>Timezone<input type="text" id="timezone" list="tzList" /></label>
+        <label>Geolocation
+          <select id="geoEnabled">
+            <option value="false">Off (use real location)</option>
+            <option value="true">On (spoofed location)</option>
+          </select>
+        </label>
+        <label>Latitude<input type="number" id="lat" step="0.0001" /></label>
+        <label>Longitude<input type="number" id="lon" step="0.0001" /></label>
+        <label>Accuracy (m)<input type="number" id="accuracy" /></label>
+      </div>
+      <datalist id="tzList"></datalist>
+    </section>
+
+    <section class="card">
+      <h2>WebRTC &amp; network</h2>
+      <div class="grid">
+        <label>WebRTC spoofing
+          <select id="rtcEnabled">
+            <option value="true">On — rewrite ICE candidates</option>
+            <option value="false">Off</option>
+          </select>
+        </label>
+        <label>Fake public IP<input type="text" id="rtcIp" placeholder="203.0.113.45" /></label>
+        <label>Proxy
+          <select id="proxyEnabled">
+            <option value="false">Off</option>
+            <option value="true">On</option>
+          </select>
+        </label>
+        <label>Proxy type
+          <select id="proxyScheme">
+            <option value="socks5">SOCKS5 (recommended — DNS goes through the proxy)</option>
+            <option value="socks4">SOCKS4</option>
+            <option value="http">HTTP</option>
+            <option value="https">HTTPS</option>
+          </select>
+        </label>
+        <label>Proxy host<input type="text" id="proxyHost" placeholder="127.0.0.1" /></label>
+        <label>Proxy port<input type="number" id="proxyPort" /></label>
+        <label>Bypass list<input type="text" id="proxyBypass" placeholder="&lt;local&gt;" /></label>
+      </div>
+      <p class="hint">Your real IP address is only hidden while a proxy is configured. The extension cannot change your IP by itself — it routes browser traffic through the proxy you provide (e.g. a local VPN client).</p>
+    </section>
+
+    <section class="card">
+      <h2>Graphics &amp; audio</h2>
+      <div class="grid wide">
+        <label>Canvas noise strength (0 = off)<input type="number" id="canvasStrength" min="0" max="8" /></label>
+        <label>WebGL vendor<input type="text" id="glVendor" /></label>
+        <label class="span2">WebGL renderer<input type="text" id="glRenderer" /></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Signals to spoof</h2>
+      <div class="toggles" id="toggles"></div>
+      <p class="hint">Turning a signal off means the page sees your real value for it — which can make the profile inconsistent. The defaults are the consistent choice.</p>
+    </section>
+
+    <footer class="foot">
+      <span id="saveState">Saved</span>
+      <span class="footright">Veil · local-only · no telemetry, no remote servers</span>
+    </footer>
+  </main>
+
+  <script type="module" src="options.js"></script>
+</body>
+</html>

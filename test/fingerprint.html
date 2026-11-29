@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Veil — fingerprint report</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font: 14px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #0e1116; color: #e6edf3; margin: 0; padding: 28px; }
+    h1 { font-size: 19px; margin: 0 0 4px; }
+    p.sub { color: #9aa7b4; margin: 0 0 20px; font-size: 13px; }
+    .bar { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
+    button { background: #2f7de1; border: 0; border-radius: 8px; color: #fff; font: inherit; font-size: 13px; padding: 8px 14px; cursor: pointer; }
+    button:hover { background: #4c9aff; }
+    table { border-collapse: collapse; width: 100%; max-width: 1180px; }
+    th, td { text-align: left; padding: 7px 14px 7px 0; border-bottom: 1px solid #2a323d; vertical-align: top; }
+    thead th { color: #9aa7b4; font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }
+    tbody th { color: #9aa7b4; font-weight: 500; width: 190px; }
+    td { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-word; width: 34%; }
+    td.real { color: #f47067; }
+    td.spoof { color: #56d364; }
+    .tag { display: inline-block; padding: 1px 7px; border-radius: 20px; font-size: 11px; margin-left: 6px; vertical-align: 1px; }
+    .spoofed { background: #16351f; color: #56d364; border: 1px solid #56d36444; }
+    .same { background: #262b33; color: #9aa7b4; border: 1px solid #ffffff14; }
+    .note { background: #16202b; border: 1px solid #2a323d; border-radius: 10px; padding: 12px 14px; max-width: 1180px; margin-top: 22px; font-size: 13px; }
+    .note b { color: #e6edf3; }
+    canvas, video { display: none; }
+  </style>
+</head>
+<body>
+  <h1>Fingerprint report</h1>
+  <p class="sub">Everything a site could read about this browser, collected locally. Nothing is uploaded.</p>
+
+  <div class="bar">
+    <button id="run">Collect</button>
+    <button id="geo">Test geolocation</button>
+    <button id="rtc">Test WebRTC</button>
+    <button id="copy">Copy JSON</button>
+  </div>
+
+  <table id="out">
+    <thead>
+      <tr><th>Signal</th><th>This machine (real)</th><th>What a site sees (spoofed)</th><th>Status</th></tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <div class="note">
+    <b>Reading this table.</b> The left column is what this computer actually reports; the right column is what a
+    website reads after Veil is applied. <span class="tag spoofed">spoofed</span> means the two differ — the signal is
+    being masked. <span class="tag same">same</span> means Veil deliberately leaves that signal alone.
+    <br /><br />
+    <b>Note:</b> this page is an extension page, so the browser does not inject content scripts into it. Veil therefore
+    applies the active profile to this page directly, in order to show you the result. For an outside check, open any
+    ordinary site in a tab and compare it with this report.
+  </div>
+
+  <script src="fingerprint.js"></script>
+</body>
+</html>

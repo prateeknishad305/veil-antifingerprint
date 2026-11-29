@@ -1,0 +1,380 @@
+/**
+ * Veil — options page.
+ *
+ * Reads the active profile from the service worker, renders it, and writes
+ * every change straight back. All edits go through the same profile model,
+ * so the user agent, client hints and screen can never drift apart.
+ */
+import { PRESETS, TIMEZONES, DEFAULT_FLAGS, emptyProfile, syncProfile } from '../lib/profiles.js';
+
+const api = typeof browser !== 'undefined' && browser.runtime ? browser : chrome;
+
+const el = (id) => document.getElementById(id);
+
+const TOGGLE_LABELS = {
+  spoofUA: ['User agent & platform', 'navigator.userAgent, platform, vendor'],
+  spoofUAData: ['Client hints', 'navigator.userAgentData, getHighEntropyValues'],
+  spoofScreen: ['Screen & display', 'screen.*, devicePixelRatio, window size'],
+  spoofCanvas: ['Canvas', '2D canvas read-back noise'],
+  spoofWebGL: ['WebGL', 'GPU vendor, renderer, limits'],
+  spoofAudio: ['WebAudio', 'audio buffer noise'],
+  spoofTimezone: ['Timezone', 'Date, Intl, getTimezoneOffset'],
+  spoofGeo: ['Geolocation', 'navigator.geolocation, permissions.query'],
+  spoofWebRTC: ['WebRTC', 'ICE candidate addresses'],
+  spoofFonts: ['Fonts', 'document.fonts.check'],
+  spoofHardware: ['Hardware', 'cores, memory, touch points'],
+  spoofConnection: ['Connection', 'rtt, downlink, effectiveType'],
+  spoofBattery: ['Battery', 'navigator.getBattery'],
+  spoofDevices: ['Media devices', 'enumerateDevices'],
+  spoofSpeech: ['Speech voices', 'speechSynthesis.getVoices'],
+  spoofStorage: ['Storage quota', 'StorageManager.estimate'],
+  spoofTiming: ['Timing jitter', 'performance.now() — can break timing-sensitive sites'],
+  hideChrome: ['Hide window.chrome', 'for non-Chromium profiles'],
+  hidePlugins: ['Replace plugin list', 'navigator.plugins / mimeTypes'],
+  hideAutomation: ['Hide automation flag', 'navigator.webdriver']
+};
+
+let profile = null;
+let enabled = true;
+let saveTimer = null;
+
+function send(message) {
+  return new Promise((resolve) => {
+    try {
+      api.runtime.sendMessage(message, (res) => {
+        void api.runtime.lastError;
+        resolve(res);
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+function toast(text, isError) {
+  let node = document.querySelector('.toast');
+  if (!node) {
+    node = document.createElement('div');
+    node.className = 'toast';
+    document.body.appendChild(node);
+  }
+  node.textContent = text;
+  node.classList.toggle('err', !!isError);
+  node.classList.add('show');
+  clearTimeout(node._t);
+  node._t = setTimeout(() => node.classList.remove('show'), 2200);
+}
+
+/* ------------------------------------------------------------------ *
+ * Rendering
+ * ------------------------------------------------------------------ */
+function renderToggles() {
+  const host = el('toggles');
+  host.innerHTML = '';
+  for (const [key, meta] of Object.entries(TOGGLE_LABELS)) {
+    const wrap = document.createElement('label');
+    wrap.className = 'toggle';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.dataset.flag = key;
+    box.checked = !!(profile.flags && profile.flags[key] !== undefined
+      ? profile.flags[key]
+      : DEFAULT_FLAGS[key]);
+    const text = document.createElement('span');
+    text.innerHTML = `${meta[0]} <span class="tag">· ${meta[1]}</span>`;
+    wrap.appendChild(box);
+    wrap.appendChild(text);
+    host.appendChild(wrap);
+  }
+  host.querySelectorAll('input[data-flag]').forEach((box) => {
+    box.addEventListener('change', () => {
+      profile.flags = profile.flags || {};
+      profile.flags[box.dataset.flag] = box.checked;
+      queueSave();
+    });
+  });
+}
+
+function renderProfile() {
+  const p = profile;
+  el('profileName').value = p.name || '';
+  el('browser').value = p.browser || 'chrome';
+  el('os').value = p.os || 'windows';
+  el('model').value = p.model || '';
+  el('ua').value = p.ua || '';
+  el('secChUa').value = p.uaData && p.uaData.brands
+    ? p.uaData.brands.map((b) => `"${b.brand}";v="${b.version}"`).join(', ')
+    : '';
+  el('chPlatform').value = (p.uaData && p.uaData.platform) || '';
+  el('chModel').value = (p.uaData && p.uaData.model) || '';
+  el('chPlatformVersion').value = (p.uaData && p.uaData.platformVersion) || '';
+  el('screenWidth').value = p.screen.width;
+  el('screenHeight').value = p.screen.height;
+  el('screenAvailWidth').value = p.screen.availWidth;
+  el('screenAvailHeight').value = p.screen.availHeight;
+  el('dpr').value = p.screen.devicePixelRatio;
+  el('cores').value = p.hardwareConcurrency;
+  el('mem').value = p.deviceMemory;
+  el('touch').value = p.maxTouchPoints;
+  el('language').value = p.language || '';
+  el('languages').value = (p.languages || []).join(', ');
+  el('timezone').value = p.timezone || '';
+  el('geoEnabled').value = String(!!p.geolocation.enabled);
+  el('lat').value = p.geolocation.latitude;
+  el('lon').value = p.geolocation.longitude;
+  el('accuracy').value = p.geolocation.accuracy;
+  el('rtcEnabled').value = String(!!p.webRTC.enabled);
+  el('rtcIp').value = p.webRTC.publicIp || '';
+  el('proxyEnabled').value = String(!!p.proxy.enabled);
+  el('proxyScheme').value = p.proxy.scheme || 'socks5';
+  el('proxyHost').value = p.proxy.host || '';
+  el('proxyPort').value = p.proxy.port || 0;
+  el('proxyBypass').value = p.proxy.bypassList || '<local>';
+  el('canvasStrength').value = p.canvas.strength;
+  el('glVendor').value = p.webgl.vendor || '';
+  el('glRenderer').value = p.webgl.renderer || '';
+  renderToggles();
+}
+
+function renderStatus(state) {
+  el('masterEnabled').checked = enabled;
+  el('masterLabel').textContent = enabled ? 'Enabled' : 'Disabled';
+  el('statusProfile').textContent = profile.name || '—';
+  const proxy = profile.proxy && profile.proxy.enabled ? ` · via ${profile.proxy.scheme}://${profile.proxy.host}:${profile.proxy.port}` : ' · direct (real IP visible)';
+  el('statusNet').textContent = `${profile.browser} ${profile.fullVersion ? profile.fullVersion.split('.')[0] : ''} · ${profile.os}${proxy}`;
+  el('statusApplied').textContent = state && state.stats && state.stats.lastApplied
+    ? new Date(state.stats.lastApplied).toLocaleTimeString()
+    : 'not yet';
+  const err = state && state.stats && state.stats.lastError;
+  const box = el('statusError');
+  if (err) {
+    box.textContent = err;
+    box.classList.add('show');
+  } else {
+    box.classList.remove('show');
+  }
+}
+
+function renderPresetSelect() {
+  const sel = el('presetSelect');
+  sel.innerHTML = '';
+  const custom = document.createElement('option');
+  custom.value = '__custom__';
+  custom.textContent = 'Custom (current settings)';
+  sel.appendChild(custom);
+  for (const p of PRESETS) {
+    const opt = document.createElement('option');
+    opt.value = p.id;
+    opt.textContent = p.name;
+    sel.appendChild(opt);
+  }
+  const match = PRESETS.find((p) => p.id === profile.id);
+  sel.value = match ? match.id : '__custom__';
+}
+
+/* ------------------------------------------------------------------ *
+ * Saving
+ * ------------------------------------------------------------------ */
+function collect() {
+  const p = profile;
+  p.name = el('profileName').value.trim() || 'Custom profile';
+  p.browser = el('browser').value;
+  p.os = el('os').value;
+  p.model = el('model').value.trim();
+  p.screen.width = Number(el('screenWidth').value) || 1920;
+  p.screen.height = Number(el('screenHeight').value) || 1080;
+  p.screen.availWidth = Number(el('screenAvailWidth').value) || p.screen.width;
+  p.screen.availHeight = Number(el('screenAvailHeight').value) || p.screen.height;
+  p.screen.devicePixelRatio = Number(el('dpr').value) || 1;
+  p.hardwareConcurrency = Number(el('cores').value) || 8;
+  p.deviceMemory = Number(el('mem').value) || 8;
+  p.maxTouchPoints = Number(el('touch').value) || 0;
+  p.language = el('language').value.trim() || 'en-US';
+  p.languages = el('languages').value.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!p.languages.length) p.languages = [p.language];
+  p.timezone = el('timezone').value.trim() || 'UTC';
+  p.geolocation.enabled = el('geoEnabled').value === 'true';
+  p.geolocation.latitude = Number(el('lat').value) || 0;
+  p.geolocation.longitude = Number(el('lon').value) || 0;
+  p.geolocation.accuracy = Number(el('accuracy').value) || 50;
+  p.webRTC.enabled = el('rtcEnabled').value === 'true';
+  p.webRTC.publicIp = el('rtcIp').value.trim() || '203.0.113.45';
+  p.proxy.enabled = el('proxyEnabled').value === 'true';
+  p.proxy.scheme = el('proxyScheme').value;
+  p.proxy.host = el('proxyHost').value.trim();
+  p.proxy.port = Number(el('proxyPort').value) || 0;
+  p.proxy.bypassList = el('proxyBypass').value.trim() || '<local>';
+  p.canvas.strength = Number(el('canvasStrength').value) || 0;
+  p.webgl.vendor = el('glVendor').value.trim();
+  p.webgl.renderer = el('glRenderer').value.trim();
+
+  // Re-derive UA + client hints from browser/OS, then re-apply manual UA edits.
+  const manualUa = el('ua').value.trim();
+  const manualCh = el('secChUa').value.trim();
+  const manualPlatform = el('chPlatform').value.trim();
+  const manualModel = el('chModel').value.trim();
+  const manualPlatformVersion = el('chPlatformVersion').value.trim();
+
+  const derived = syncProfile(p);
+  derived.flags = p.flags;
+  derived.canvas = p.canvas;
+  derived.webgl = p.webgl;
+  derived.geolocation = p.geolocation;
+  derived.webRTC = p.webRTC;
+  derived.proxy = p.proxy;
+  derived.seed = p.seed;
+
+  if (manualUa) derived.ua = manualUa;
+  if (manualCh) {
+    derived.uaData.brands = manualCh.split(',').map((chunk) => {
+      const m = /"([^"]+)";\s*v="([^"]+)"/.exec(chunk.trim());
+      return m ? { brand: m[1], version: m[2] } : { brand: chunk.trim(), version: '0' };
+    });
+  }
+  if (manualPlatform) derived.uaData.platform = manualPlatform;
+  if (manualModel) derived.uaData.model = manualModel;
+  if (manualPlatformVersion) derived.uaData.platformVersion = manualPlatformVersion;
+  derived.appVersion = derived.ua.replace(/^Mozilla\//, '');
+  return derived;
+}
+
+function queueSave() {
+  el('saveState').textContent = 'Saving…';
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    profile = collect();
+    const res = await send({ type: 'veil:saveProfile', profile });
+    el('saveState').textContent = res && res.ok ? 'Saved' : 'Save failed';
+    if (res && res.ok) refreshStatus();
+  }, 220);
+}
+
+/* ------------------------------------------------------------------ *
+ * Wiring
+ * ------------------------------------------------------------------ */
+function bindInputs() {
+  const ids = [
+    'profileName', 'model', 'screenWidth', 'screenHeight', 'screenAvailWidth', 'screenAvailHeight',
+    'dpr', 'cores', 'mem', 'touch', 'language', 'languages', 'timezone', 'lat', 'lon', 'accuracy',
+    'rtcIp', 'proxyScheme', 'proxyHost', 'proxyPort', 'proxyBypass', 'canvasStrength', 'glVendor',
+    'glRenderer'
+  ];
+  ids.forEach((id) => {
+    const node = el(id);
+    node.addEventListener('change', queueSave);
+    if (node.tagName === 'INPUT' && node.type === 'text') node.addEventListener('blur', queueSave);
+  });
+
+  ['browser', 'os', 'geoEnabled', 'rtcEnabled', 'proxyEnabled'].forEach((id) => {
+    el(id).addEventListener('change', async () => {
+      if (id === 'browser' || id === 'os') {
+        const derived = syncProfile(collect());
+        derived.flags = profile.flags;
+        profile = derived;
+        renderProfile();
+      }
+      queueSave();
+    });
+  });
+
+  el('masterEnabled').addEventListener('change', async (ev) => {
+    enabled = ev.target.checked;
+    await send({ type: 'veil:setEnabled', enabled });
+    el('masterLabel').textContent = enabled ? 'Enabled' : 'Disabled';
+    refreshStatus();
+  });
+
+  el('btnApply').addEventListener('click', async () => {
+    await send({ type: 'veil:applyNow' });
+    toast('Applied to all open tabs');
+    refreshStatus();
+  });
+
+  el('btnTest').addEventListener('click', () => {
+    api.tabs.create({ url: api.runtime.getURL('test/fingerprint.html') });
+  });
+
+  el('presetSelect').addEventListener('change', (ev) => {
+    const preset = PRESETS.find((p) => p.id === ev.target.value);
+    if (!preset) return;
+    profile = JSON.parse(JSON.stringify(preset));
+    renderProfile();
+    queueSave();
+  });
+
+  el('btnMatch').addEventListener('click', async () => {
+    const res = await send({ type: 'veil:matchDevice' });
+    if (res && res.profile) {
+      profile = res.profile;
+      renderProfile();
+      toast('Matched to this device');
+    }
+  });
+
+  el('btnRandom').addEventListener('click', async () => {
+    const res = await send({ type: 'veil:randomize' });
+    if (res && res.profile) {
+      profile = res.profile;
+      renderProfile();
+      toast('New random profile generated');
+    }
+  });
+
+  el('btnExport').addEventListener('click', () => {
+    const blob = new Blob([JSON.stringify(profile, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `veil-profile-${(profile.name || 'profile').replace(/\W+/g, '-').toLowerCase()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  });
+
+  el('btnImport').addEventListener('click', () => el('fileImport').click());
+  el('fileImport').addEventListener('change', async (ev) => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const merged = syncProfile(emptyProfile(parsed));
+      merged.flags = { ...DEFAULT_FLAGS, ...(parsed.flags || {}) };
+      profile = merged;
+      renderProfile();
+      queueSave();
+      toast('Profile imported');
+    } catch (e) {
+      toast('Could not read that file', true);
+    }
+    ev.target.value = '';
+  });
+}
+
+async function refreshStatus() {
+  const state = await send({ type: 'veil:getState' });
+  if (!state) return;
+  enabled = state.enabled;
+  renderStatus(state);
+}
+
+(async function init() {
+  const tz = el('tzList');
+  TIMEZONES.forEach((t) => {
+    const o = document.createElement('option');
+    o.value = t;
+    tz.appendChild(o);
+  });
+
+  const state = await send({ type: 'veil:getState' });
+  if (!state) {
+    toast('Could not reach the extension service worker', true);
+    return;
+  }
+  profile = state.profile || PRESETS[0];
+  enabled = state.enabled;
+  renderPresetSelect();
+  renderProfile();
+  renderStatus(state);
+  bindInputs();
+  el('saveState').textContent = 'Saved';
+})();
