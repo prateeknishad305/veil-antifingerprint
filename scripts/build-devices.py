@@ -31,7 +31,8 @@ import sys
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, "src", "lib", "devices.js")
+OUT_DIR = os.path.join(ROOT, "src", "lib", "devices")
+CHUNK_BYTES = 380 * 1024
 
 SOURCES = {
     "certified": "https://raw.githubusercontent.com/androidtrackers/certified-android-devices/master/by_model.json",
@@ -527,27 +528,65 @@ def main():
  * {len(entries):,} real devices with their real model identifiers.
  *
  * Sources:
- *   - Google Play certified device list via pbakondy/android-device-list (MIT)
+ *   - Google Play certified device list via androidtrackers/certified-android-devices (MIT)
+ *   - pbakondy/android-device-list (MIT)
  *   - Matomo device-detector regexes (LGPL v3)
  *   - mataanin/android-devices screen specifications
  *
  * Regenerate with:  python3 scripts/build-devices.py
  *
- * Format: brand|modelId|name|kind|os|width|height|dpr|gpu|osVersion
+ * The catalogue is split into chunks so that no single file is huge;
+ * index.js joins them back together. Format:
+ *   brand|modelId|name|kind|os|width|height|dpr|gpu|osVersion
  * kind: phone | tablet | desktop | tv | watch | console | other
  */
 """
 
-    body = "export const DEVICE_DATA = `" + "\\n".join(lines) + "`;\n"
-    body += f"export const DEVICE_COUNT = {len(entries)};\n"
-    body += "export const DEVICE_KIND_COUNTS = " + json.dumps(counts) + ";\n"
-    body += "export const GPU_FAMILIES = " + json.dumps(GPU_FAMILIES, indent=2) + ";\n"
+    # ---- split the catalogue into chunk modules ----------------------------
+    os.makedirs(OUT_DIR, exist_ok=True)
+    for stale in os.listdir(OUT_DIR):
+        if stale.endswith(".js"):
+            os.remove(os.path.join(OUT_DIR, stale))
 
-    with open(OUT, "w") as f:
-        f.write(header + body)
+    chunks = []
+    current = []
+    size = 0
+    for line in lines:
+        if size + len(line) + 1 > CHUNK_BYTES and current:
+            chunks.append(current)
+            current = []
+            size = 0
+        current.append(line)
+        size += len(line) + 1
+    if current:
+        chunks.append(current)
 
-    size = os.path.getsize(OUT)
-    print(f"wrote {OUT}: {len(entries):,} devices, {size // 1024} KB")
+    names = []
+    for i, chunk in enumerate(chunks):
+        name = f"chunk-{i:02d}.js"
+        names.append(name)
+        chunk_header = header.replace(
+            f"{len(entries):,} real devices",
+            f"{len(chunk):,} of {len(entries):,} real devices")
+        with open(os.path.join(OUT_DIR, name), "w") as f:
+            f.write(chunk_header)
+            f.write(f"export const DATA_{i:02d} = `" + "\\n".join(chunk) + "`;\n")
+
+    index = header + "\n"
+    for i, name in enumerate(names):
+        index += f"import {{ DATA_{i:02d} }} from './{name}';\n"
+    index += "\nexport const DEVICE_DATA = [\n"
+    for i in range(len(names)):
+        index += f"  DATA_{i:02d},\n"
+    index += "].join('\\n');\n"
+    index += f"export const DEVICE_COUNT = {len(entries)};\n"
+    index += "export const DEVICE_KIND_COUNTS = " + json.dumps(counts) + ";\n"
+    index += "export const GPU_FAMILIES = " + json.dumps(GPU_FAMILIES, indent=2) + ";\n"
+    with open(os.path.join(OUT_DIR, "index.js"), "w") as f:
+        f.write(index)
+
+    total = sum(os.path.getsize(os.path.join(OUT_DIR, n)) for n in names + ["index.js"])
+    print(f"wrote {OUT_DIR}: {len(entries):,} devices in {len(names)} chunks, {total // 1024} KB total")
     print("by kind:", counts)
 
 

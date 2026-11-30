@@ -1,12 +1,12 @@
 /**
  * Veil — device catalogue helpers.
  *
- * Parses the generated device data (43k+ real devices with real model
+ * Parses the generated device data (55k+ real devices with real model
  * identifiers) and turns a chosen device into a complete, internally
  * consistent profile: user agent, client hints, screen metrics, GPU
  * family, fonts and hardware hints all follow from that one device.
  */
-import { DEVICE_DATA, DEVICE_COUNT, DEVICE_KIND_COUNTS, GPU_FAMILIES } from './devices.js';
+import { DEVICE_DATA, DEVICE_COUNT, DEVICE_KIND_COUNTS, GPU_FAMILIES } from './devices/index.js';
 import { emptyProfile, syncProfile, hashString } from './profiles.js';
 
 let index = null;
