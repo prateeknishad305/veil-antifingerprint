@@ -6,6 +6,7 @@
  * so the user agent, client hints and screen can never drift apart.
  */
 import { PRESETS, TIMEZONES, DEFAULT_FLAGS, emptyProfile, syncProfile } from '../lib/profiles.js';
+import { searchDevices, brands, deviceCount, kindCounts, deviceToProfile } from '../lib/catalog.js';
 
 const api = typeof browser !== 'undefined' && browser.runtime ? browser : chrome;
 
@@ -31,7 +32,9 @@ const TOGGLE_LABELS = {
   spoofTiming: ['Timing jitter', 'performance.now() — can break timing-sensitive sites'],
   hideChrome: ['Hide window.chrome', 'for non-Chromium profiles'],
   hidePlugins: ['Replace plugin list', 'navigator.plugins / mimeTypes'],
-  hideAutomation: ['Hide automation flag', 'navigator.webdriver']
+  hideAutomation: ['Hide automation flag', 'navigator.webdriver'],
+  blockWebRTC: ['Hard-block WebRTC', 'removes RTCPeerConnection entirely'],
+  normalizeTiming: ['Normalise timer precision', 'quantises performance.now() / Date.now()']
 };
 
 let profile = null;
@@ -123,6 +126,7 @@ function renderProfile() {
   el('lat').value = p.geolocation.latitude;
   el('lon').value = p.geolocation.longitude;
   el('accuracy').value = p.geolocation.accuracy;
+  el('blockWebRTC').value = String(!!(p.flags && p.flags.blockWebRTC));
   el('rtcEnabled').value = String(!!p.webRTC.enabled);
   el('rtcIp').value = p.webRTC.publicIp || '';
   el('proxyEnabled').value = String(!!p.proxy.enabled);
@@ -145,6 +149,41 @@ function renderStatus(state) {
   el('statusApplied').textContent = state && state.stats && state.stats.lastApplied
     ? new Date(state.stats.lastApplied).toLocaleTimeString()
     : 'not yet';
+  const px = el('proxyState');
+  if (px) {
+    const eff = state.effectiveProxy || {};
+    const cfg = profile.proxy || {};
+    if (cfg.enabled && cfg.host) {
+      px.textContent = `proxy: ${eff.mode || 'unknown'} → ${eff.scheme || cfg.scheme}://${eff.host || cfg.host}:${eff.port || cfg.port}` +
+        (state.stats && state.stats.lastError ? '  |  ' + state.stats.lastError : '');
+      px.className = 'proxystate ' + (eff.mode === 'fixed_servers' ? 'on' : 'err');
+    } else {
+      px.textContent = 'proxy: off — your real IP address is visible to every site you visit';
+      px.className = 'proxystate err';
+    }
+  }
+  const cons = el('consistency');
+  if (cons) {
+    const missing = [];
+    const allowed = (profile.fonts && profile.fonts.allowed) || [];
+    ['Calibri', 'Helvetica Neue', 'Roboto', 'DejaVu Sans', 'Menlo', 'Segoe UI', 'Arial', 'Times New Roman'].forEach((f) => {
+      if (allowed.indexOf(f) === -1) return;
+      try { if (!document.fonts.check('12px "' + f + '"')) missing.push(f); } catch (e) { /* ignore */ }
+    });
+    const gpu = (profile.webgl && profile.webgl.renderer) || '';
+    const soft = /swiftshader|llvmpipe|software/i.test(gpu);
+    if (soft) {
+      cons.textContent = 'consistency: the claimed GPU is a software rasteriser — a server that renders and compares pixels can tell';
+      cons.className = 'proxystate err';
+    } else if (missing.length) {
+      cons.textContent = 'consistency: this machine lacks ' + missing.join(', ') +
+        ' — text drawn into a canvas will not match a real ' + profile.os + ' device';
+      cons.className = 'proxystate err';
+    } else {
+      cons.textContent = 'consistency: fonts and GPU match the claimed ' + profile.os + ' device';
+      cons.className = 'proxystate on';
+    }
+  }
   const err = state && state.stats && state.stats.lastError;
   const box = el('statusError');
   if (err) {
@@ -153,6 +192,60 @@ function renderStatus(state) {
   } else {
     box.classList.remove('show');
   }
+}
+
+function renderCatalogue() {
+  const hint = el('catHint');
+  const counts = kindCounts();
+  if (hint) {
+    hint.textContent = `${deviceCount().toLocaleString()} real devices — ${(counts.phone || 0).toLocaleString()} phones, ` +
+      `${(counts.tablet || 0).toLocaleString()} tablets, ${(counts.desktop || 0).toLocaleString()} desktops.`;
+  }
+  const brandSel = el('deviceBrand');
+  if (brandSel && brandSel.options.length <= 1) {
+    brands().forEach((b) => {
+      const o = document.createElement('option');
+      o.value = b; o.textContent = b;
+      brandSel.appendChild(o);
+    });
+  }
+}
+
+function renderResults() {
+  const host = el('deviceResults');
+  if (!host) return;
+  const list = searchDevices(el('deviceSearch').value, {
+    kind: el('deviceKind').value,
+    brand: el('deviceBrand').value,
+    limit: 80
+  });
+  host.innerHTML = '';
+  if (!list.length) {
+    host.innerHTML = '<div class="empty">No device matches that search.</div>';
+    return;
+  }
+  list.forEach((d) => {
+    const row = document.createElement('div');
+    row.className = 'row-item';
+    const label = document.createElement('span');
+    label.className = 'm';
+    label.textContent = (d.brand ? d.brand + ' ' : '') + d.name;
+    const id = document.createElement('span');
+    id.className = 'id';
+    id.textContent = d.id;
+    const sp = document.createElement('span');
+    sp.className = 'sp';
+    sp.textContent = `${d.width}×${d.height}@${d.dpr} · ${d.kind}${d.osVersion ? ' · v' + d.osVersion : ''}`;
+    row.appendChild(label); row.appendChild(id); row.appendChild(sp);
+    row.addEventListener('click', () => {
+      profile = deviceToProfile(d, profile);
+      renderProfile();
+      el('presetSelect').value = '__custom__';
+      queueSave();
+      toast(`${label.textContent} applied`);
+    });
+    host.appendChild(row);
+  });
 }
 
 function renderPresetSelect() {
@@ -197,6 +290,9 @@ function collect() {
   p.geolocation.latitude = Number(el('lat').value) || 0;
   p.geolocation.longitude = Number(el('lon').value) || 0;
   p.geolocation.accuracy = Number(el('accuracy').value) || 50;
+  p.flags = p.flags || {};
+  p.flags.blockWebRTC = el('blockWebRTC').value === 'true';
+  p.flags.normalizeTiming = !!(p.flags.normalizeTiming !== false);
   p.webRTC.enabled = el('rtcEnabled').value === 'true';
   p.webRTC.publicIp = el('rtcIp').value.trim() || '203.0.113.45';
   p.proxy.enabled = el('proxyEnabled').value === 'true';
@@ -216,7 +312,10 @@ function collect() {
   const manualPlatformVersion = el('chPlatformVersion').value.trim();
 
   const derived = syncProfile(p);
-  derived.flags = p.flags;
+  derived.flags = Object.assign({}, p.flags);
+  derived.androidVersion = p.androidVersion || '14';
+  derived.deviceId = p.deviceId;
+  derived.deviceKind = p.deviceKind;
   derived.canvas = p.canvas;
   derived.webgl = p.webgl;
   derived.geolocation = p.geolocation;
@@ -284,6 +383,14 @@ function bindInputs() {
     refreshStatus();
   });
 
+  let catTimer = null;
+  const onCatInput = () => { clearTimeout(catTimer); catTimer = setTimeout(renderResults, 120); };
+  ['deviceSearch', 'deviceKind', 'deviceBrand'].forEach((id) => {
+    const node = el(id);
+    if (node) node.addEventListener('input', onCatInput);
+    if (node) node.addEventListener('change', onCatInput);
+  });
+
   el('btnApply').addEventListener('click', async () => {
     await send({ type: 'veil:applyNow' });
     toast('Applied to all open tabs');
@@ -299,6 +406,7 @@ function bindInputs() {
     if (!preset) return;
     profile = JSON.parse(JSON.stringify(preset));
     renderProfile();
+    el('presetSelect').value = preset.id;
     queueSave();
   });
 
@@ -372,9 +480,11 @@ async function refreshStatus() {
   }
   profile = state.profile || PRESETS[0];
   enabled = state.enabled;
+  renderCatalogue();
   renderPresetSelect();
   renderProfile();
   renderStatus(state);
+  renderResults();
   bindInputs();
   el('saveState').textContent = 'Saved';
 })();

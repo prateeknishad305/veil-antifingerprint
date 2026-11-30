@@ -33,6 +33,29 @@
       <button class="btn" id="btnApply">Apply now</button>
     </div>
     <div class="statuserror" id="statusError"></div>
+    <div class="proxystate" id="proxyState">proxy: not configured</div>
+    <div class="proxystate" id="consistency">consistency: —</div>
+
+    <section class="card">
+      <h2>Device catalogue</h2>
+      <p class="hint" id="catHint">Loading catalogue…</p>
+      <div class="row catrow">
+        <input type="text" id="deviceSearch" placeholder="Search 43,000+ real devices — e.g. SM-S938B, Pixel 9, Galaxy S24" autocomplete="off" />
+        <select id="deviceKind">
+          <option value="all">All</option>
+          <option value="phone">Phones</option>
+          <option value="tablet">Tablets</option>
+          <option value="desktop">Desktops</option>
+          <option value="watch">Watches</option>
+          <option value="tv">TVs</option>
+        </select>
+        <select id="deviceBrand"><option value="all">All brands</option></select>
+      </div>
+      <div class="results" id="deviceResults"></div>
+      <p class="hint">Every entry is a real device with its real model identifier (Build.MODEL / codename). Picking one sets the
+      user agent, client hints, screen metrics, pixel ratio, GPU family and font set to that device — all derived from one
+      profile so they cannot contradict each other.</p>
+    </section>
 
     <section class="card">
       <h2>Profile</h2>
@@ -133,6 +156,12 @@
     <section class="card">
       <h2>WebRTC &amp; network</h2>
       <div class="grid">
+        <label>WebRTC hard block
+          <select id="blockWebRTC">
+            <option value="false">Off</option>
+            <option value="true">On — remove RTCPeerConnection entirely</option>
+          </select>
+        </label>
         <label>WebRTC spoofing
           <select id="rtcEnabled">
             <option value="true">On — rewrite ICE candidates</option>

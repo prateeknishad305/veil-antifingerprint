@@ -41,12 +41,29 @@ function render() {
   el('netId').textContent = `${p.browser} ${chromeVer} · ${p.os} · ${p.screen.width}×${p.screen.height}@${p.screen.devicePixelRatio}x`;
 
   const ipState = el('ipState');
+  const eff = state.effectiveProxy || {};
   if (p.proxy && p.proxy.enabled && p.proxy.host) {
-    ipState.textContent = `hidden via ${p.proxy.scheme}://${p.proxy.host}:${p.proxy.port}`;
-    ipState.className = 'good';
+    if (eff.mode === 'fixed_servers' && eff.host) {
+      ipState.textContent = `hidden via ${eff.scheme}://${eff.host}:${eff.port}`;
+      ipState.className = 'good';
+    } else {
+      ipState.textContent = 'proxy NOT applied (' + (eff.mode || 'unknown') + ')';
+      ipState.className = 'warn';
+    }
+    if (state.stats && state.stats.lastError) {
+      ipState.textContent += ' — ' + state.stats.lastError;
+      ipState.className = 'warn';
+    }
   } else {
     ipState.textContent = 'real IP visible — no proxy';
     ipState.className = 'warn';
+  }
+
+  const rtc = el('rtcState');
+  if (rtc) {
+    const blocked = !!(p.flags && p.flags.blockWebRTC);
+    rtc.textContent = blocked ? 'WebRTC API removed' : 'WebRTC candidates rewritten';
+    rtc.className = blocked ? 'good' : '';
   }
 
   const sel = el('preset');

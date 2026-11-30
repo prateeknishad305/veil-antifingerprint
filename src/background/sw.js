@@ -213,36 +213,125 @@ async function applyHeaderRules(profile) {
 
 /* ------------------------------------------------------------------ *
  * Network layer: proxy (this is what actually hides the IP)
+ *
+ * Chrome and Firefox want completely different shapes here, and Chrome
+ * rejects a string for `bypassList` (it must be an array) — a rejected
+ * config means the proxy silently never applies and the real IP leaks.
  * ------------------------------------------------------------------ */
+// Chrome 148+ also exposes a `browser.*` namespace, so `typeof browser` does
+// not identify Firefox. runtime.getBrowserInfo() is Firefox-only.
+const IS_FIREFOX = typeof browser !== 'undefined' && browser.runtime &&
+  typeof browser.runtime.getBrowserInfo === 'function';
+
+function normalizeScheme(scheme) {
+  const s = String(scheme || 'socks5').toLowerCase();
+  if (s === 'socks' || s === 'socks5') return 'socks5';
+  if (s === 'socks4') return 'socks4';
+  if (s === 'https') return 'https';
+  if (s === 'quic') return 'quic';
+  return 'http';
+}
+
+function splitBypass(value) {
+  if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
+  return String(value || '')
+    .split(/[,\s]+/)
+    .map((v) => v.trim())
+    .filter(Boolean);
+}
+
+function defaultPortFor(scheme) {
+  switch (scheme) {
+    case 'http': return 80;
+    case 'https': return 443;
+    case 'socks4':
+    case 'socks5': return 1080;
+    default: return 1080;
+  }
+}
+
+async function readEffectiveProxy() {
+  try {
+    const result = await new Promise((resolve) => {
+      api.proxy.settings.get({ incognito: false }, (cfg) => resolve(cfg));
+    });
+    // Chrome hands back the ChromeSetting wrapper ({value, levelOfControl}),
+    // Firefox hands back the config itself.
+    const cfg = (result && result.value) ? result.value : (result || {});
+    const rules = cfg.rules || {};
+    const sp = rules.singleProxy || {};
+    return {
+      mode: cfg.mode || 'unknown',
+      scheme: sp.scheme || null,
+      host: sp.host || null,
+      port: sp.port || null,
+      bypass: rules.bypassList || null
+    };
+  } catch (e) {
+    return { mode: 'unknown', error: String(e && e.message) };
+  }
+}
+
 async function applyProxy(profile) {
   const proxy = (profile && profile.proxy) || {};
-  try {
-    if (!proxy.enabled || !proxy.host) {
+  if (!proxy.enabled || !proxy.host || !String(proxy.host).trim()) {
+    try {
       await new Promise((resolve) => {
         api.proxy.settings.clear({ scope: 'regular' }, () => resolve());
       });
+      stats.proxy = { enabled: false, mode: 'direct' };
+      stats.lastError = '';
       return { ok: true, cleared: true };
+    } catch (e) {
+      stats.lastError = 'Proxy: ' + String(e && e.message);
+      return { ok: false, error: stats.lastError };
     }
-    const scheme = proxy.scheme || 'socks5';
-    const value = {
-      mode: 'fixed_servers',
-      rules: {
-        singleProxy: { scheme, host: proxy.host, port: Number(proxy.port) || 0 },
-        bypassList: proxy.bypassList || '<local>'
+  }
+
+  const scheme = normalizeScheme(proxy.scheme);
+  const host = String(proxy.host).trim();
+  const port = Number(proxy.port) || defaultPortFor(scheme);
+  const bypass = splitBypass(proxy.bypassList);
+
+  try {
+    if (IS_FIREFOX) {
+      const value = { proxyType: 'manual' };
+      if (scheme === 'socks5' || scheme === 'socks4') {
+        value.socks = host;
+        value.socksVersion = scheme === 'socks4' ? 4 : 5;
+        value.proxyDNS = scheme === 'socks5';
+      } else {
+        value.http = `http://${host}:${port}`;
+        value.ssl = `http://${host}:${port}`;
       }
-    };
-    await new Promise((resolve, reject) => {
-      api.proxy.settings.set({ value, scope: 'regular' }, () => {
-        const err = api.proxy.lastError;
-        if (err) reject(new Error(err.message));
-        else resolve();
+      if (bypass.length) value.passthrough = bypass.join(', ');
+      await api.proxy.settings.set({ value });
+    } else {
+      const value = {
+        mode: 'fixed_servers',
+        rules: {
+          // NOTE: Chrome requires bypassList to be an array — passing a
+          // string makes the whole rule invalid and the proxy never applies.
+          singleProxy: { scheme, host, port },
+          bypassList: bypass
+        }
+      };
+      await new Promise((resolve, reject) => {
+        api.proxy.settings.set({ value, scope: 'regular' }, () => {
+          const err = api.proxy.lastError;
+          if (err) reject(new Error(err.message));
+          else resolve();
+        });
       });
-    });
-    return { ok: true, cleared: false };
+    }
+    stats.proxy = { enabled: true, scheme, host, port, bypass };
+    stats.lastError = '';
+    return { ok: true, cleared: false, scheme, host, port };
   } catch (e) {
     console.warn('[Veil] proxy failed:', e && e.message);
     stats.lastError = 'Proxy: ' + String(e && e.message);
-    return { ok: false, error: String(e && e.message) };
+    stats.proxy = { enabled: false, error: stats.lastError };
+    return { ok: false, error: stats.lastError };
   }
 }
 
@@ -250,7 +339,8 @@ async function applyProxy(profile) {
  * Network layer: WebRTC IP leak + real geolocation leak
  * ------------------------------------------------------------------ */
 async function applyPrivacy(profile) {
-  const on = !!(profile && profile.flags && profile.flags.spoofWebRTC);
+  const proxyOn = !!(profile && profile.proxy && profile.proxy.enabled && profile.proxy.host);
+  const on = proxyOn || !!(profile && profile.flags && profile.flags.spoofWebRTC);
   try {
     if (api.privacy && api.privacy.network && api.privacy.network.webRTCIPHandlingPolicy) {
       await new Promise((resolve) => {
@@ -386,6 +476,15 @@ function buildMenu() {
 /* ------------------------------------------------------------------ *
  * Event wiring
  * ------------------------------------------------------------------ */
+if (api.proxy && api.proxy.onProxyError) {
+  api.proxy.onProxyError.addListener((details) => {
+    const msg = 'Proxy error: ' + (details && details.error ? details.error : 'unknown');
+    stats.lastError = msg;
+    stats.proxyError = msg;
+    console.warn('[Veil]', msg);
+  });
+}
+
 api.runtime.onInstalled.addListener(async (details) => {
   await loadCache();
   if (details && details.reason === 'install') {
@@ -464,6 +563,8 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           presets: PRESETS.map((p) => ({ id: p.id, name: p.name })),
           siteMap: cache.siteMap,
           generation: cache.generation,
+          proxy: stats.proxy || null,
+          effectiveProxy: await readEffectiveProxy(),
           stats
         });
         break;

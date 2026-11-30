@@ -38,6 +38,30 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const port = server.address().port;
 
+/* --- a real HTTP proxy: proves traffic actually leaves through it --- */
+let proxyHits = 0;
+const proxy = createServer((req, res) => {
+  proxyHits++;
+  let target;
+  try { target = new URL(req.url); } catch (e) { res.writeHead(400); res.end('bad proxy request'); return; }
+  const upstream = createServer; // placeholder to keep lint quiet
+  const { request } = require('node:http');
+  const forwarded = request({
+    host: target.hostname,
+    port: target.port || 80,
+    path: target.pathname + target.search,
+    method: req.method,
+    headers: Object.assign({}, req.headers, { host: target.host })
+  }, (r) => {
+    res.writeHead(r.statusCode, r.headers);
+    r.pipe(res);
+  });
+  forwarded.on('error', () => { res.writeHead(502); res.end('proxy upstream error'); });
+  req.pipe(forwarded);
+});
+await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+const proxyPort = proxy.address().port;
+
 /* --- launch chromium with the extension --- */
 const userDataDir = mkdtempSync(join(tmpdir(), 'veil-'));
 const context = await chromium.launchPersistentContext(userDataDir, {
@@ -54,7 +78,11 @@ let worker = context.serviceWorkers()[0];
 if (!worker) worker = await context.waitForEvent('serviceworker', { timeout: 20000 });
 const extensionId = new URL(worker.url()).host;
 
-worker.on('console', (m) => { if (m.type() === 'error') errors.push('sw: ' + m.text()); });
+worker.on('console', (m) => {
+  const text = m.text();
+  if (m.type() === 'error') errors.push('sw: ' + text);
+  if (/\[Veil\]/.test(text)) console.log('[sw]', text.slice(0, 200));
+});
 
 const page = await context.newPage();
 page.on('pageerror', (e) => errors.push('page: ' + e.message));
@@ -132,8 +160,62 @@ const afterSwitch = await page.evaluate(() => ({
 }));
 const seenAfter = await page.evaluate(async () => (await fetch('/headers')).text());
 
+/* --- proxy phase: the request must leave through the proxy --- */
+proxyHits = 0;
+await worker.evaluate(async (port) => {
+  const items = await chrome.storage.local.get(['veilProfile']);
+  const p = items.veilProfile;
+  // empty bypass list: '<local>' would bypass test.localhost by design
+  p.proxy = { enabled: true, scheme: 'http', host: '127.0.0.1', port, bypassList: '' };
+  await chrome.storage.local.set({ veilProfile: p });
+}, proxyPort);
+await page.waitForTimeout(1500);
+const proxyState = await worker.evaluate(async () => {
+  const items = await chrome.storage.local.get(['veilProfile']);
+  const raw = await new Promise((r) => chrome.proxy.settings.get({ incognito: false }, r));
+  const cfg = (raw && raw.value) ? raw.value : (raw || {});
+  const rules = (cfg && cfg.rules) || {};
+  const sp = rules.singleProxy || {};
+  return {
+    profile: items.veilProfile.proxy,
+    mode: cfg && cfg.mode,
+    scheme: sp.scheme, host: sp.host, port: sp.port,
+    bypass: rules.bypassList,
+    lastError: (await chrome.storage.local.get('x')) && null
+  };
+});
+// Chromium never proxies loopback destinations, so the proof has to use a
+// real off-box host: the request must arrive at our proxy, not directly.
+await page.goto('http://example.com/', { waitUntil: 'domcontentloaded' }).catch(() => {});
+await page.waitForTimeout(800);
+const proxiedSeen = await page.evaluate(async () => {
+  try { return await (await fetch('/headers')).text(); } catch (e) { return 'no-local-fetch'; }
+});
+const hitsAfterProxy = proxyHits;
+
+/* --- hard WebRTC block --- */
+await worker.evaluate(async () => {
+  const items = await chrome.storage.local.get(['veilProfile']);
+  const p = items.veilProfile;
+  p.proxy = { enabled: false, scheme: 'http', host: '', port: 0, bypassList: '<local>' };
+  p.flags = Object.assign({}, p.flags, { blockWebRTC: true, normalizeTiming: true });
+  await chrome.storage.local.set({ veilProfile: p });
+});
+await page.waitForTimeout(1200);
+const rtcState = await page.evaluate(() => ({
+  hasPeerConnection: typeof window.RTCPeerConnection !== 'undefined',
+  now1: performance.now(),
+  now2: performance.now()
+}));
+
 /* --- reactive path: disable -> page must fall back to the real device --- */
-await worker.evaluate(async () => { await chrome.storage.local.set({ veilEnabled: false }); });
+await worker.evaluate(async () => {
+  const items = await chrome.storage.local.get(['veilProfile']);
+  const p = items.veilProfile;
+  p.proxy = { enabled: false, scheme: 'http', host: '', port: 0, bypassList: '<local>' };
+  p.flags = Object.assign({}, p.flags, { blockWebRTC: false, normalizeTiming: false });
+  await chrome.storage.local.set({ veilProfile: p, veilEnabled: false });
+});
 await page.waitForTimeout(1200);
 const afterDisable = await page.evaluate(() => ({
   ua: navigator.userAgent,
@@ -144,6 +226,7 @@ const afterDisable = await page.evaluate(() => ({
 
 await context.close();
 server.close();
+proxy.close();
 
 /* --- assertions --- */
 const checks = [];
@@ -184,6 +267,17 @@ check('profile switch reaches the wire (Sec-CH-UA-Platform)',
   seenAfter.split('\n').some((l) => l.toLowerCase().startsWith('sec-ch-ua-platform') && l.includes('macOS')),
   seenAfter.split('\n').find((l) => l.toLowerCase().startsWith('sec-ch-ua-platform')) || 'not seen');
 
+check('proxy mode is fixed_servers', proxyState.mode === 'fixed_servers', JSON.stringify(proxyState));
+check('proxy scheme/host/port applied', proxyState.scheme === 'http' && proxyState.host === '127.0.0.1' && proxyState.port === proxyPort,
+  `${proxyState.scheme}://${proxyState.host}:${proxyState.port}`);
+check('bypassList is an array (Chrome requirement)',
+  proxyState.bypass === undefined || Array.isArray(proxyState.bypass), JSON.stringify(proxyState.bypass));
+check('proxy actually applied (not system mode)', proxyState.mode !== 'system', proxyState.mode);
+check('traffic actually went through the proxy', hitsAfterProxy > 0, `${hitsAfterProxy} proxy hits`);
+check('proxied page still works', proxiedSeen !== 'no-local-fetch', proxiedSeen.slice(0, 60));
+check('WebRTC hard-blocked', rtcState.hasPeerConnection === false, 'RTCPeerConnection still present');
+check('performance.now quantised', Math.abs((rtcState.now1 * 10) % 1) < 1e-9 || String(rtcState.now1).split('.')[1].length <= 1,
+  `${rtcState.now1} / ${rtcState.now2}`);
 check('disable reverts to the real UA', afterDisable.ua.includes('HeadlessChrome'), afterDisable.ua);
 check('disable reverts to the real platform', afterDisable.platform === 'Linux x86_64', afterDisable.platform);
 check('disable reverts to the real timezone', afterDisable.tz === 'UTC', afterDisable.tz);

@@ -13,6 +13,48 @@ the extension has no servers, accounts or telemetry.
 
 ---
 
+## Quick start
+
+```bash
+cd veil-extension
+./scripts/build.sh          # -> dist/chrome and dist/firefox
+```
+
+1. `chrome://extensions` → Developer mode → **Load unpacked** → `dist/chrome`
+2. Open the popup → **Match this device** (keeps your real screen, cores and
+   timezone — the strongest anti-fingerprinting baseline)
+3. Options → *WebRTC & network* → turn the **proxy on** and enter your
+   VPN/proxy host and port. Without this your real IP is visible; the
+   extension cannot change it by itself.
+
+Firefox: `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on** →
+`dist/firefox/manifest.json` (Firefox 128+).
+
+---
+
+## The device catalogue
+
+**55,400 real devices** with their **real model identifiers** — `SM-S938B`,
+`Pixel 9`, `SM-A155F`, `2201116TG`, `CPH2451` — not vague "Android phone"
+strings. The options page has a searchable picker over the whole catalogue;
+picking a device sets the user agent, the UA client hints, the screen metrics,
+the pixel ratio, the GPU family, the font set and the touch points from that
+one device, so they cannot contradict each other.
+
+Sources (regenerate with `python3 scripts/build-devices.py`):
+
+| Source | License | What it provides |
+|---|---|---|
+| [androidtrackers/certified-android-devices](https://github.com/androidtrackers/certified-android-devices) | MIT | current Google Play certified list: Build.MODEL → brand, marketing name, codename |
+| [pbakondy/android-device-list](https://github.com/pbakondy/android-device-list) | MIT | earlier Play snapshot, marketing names |
+| [matomo-org/device-detector](https://github.com/matomo-org/device-detector) | LGPL v3 | device types, marketing names, laptop/desktop models |
+| [mataanin/android-devices](https://github.com/mataanin/android-devices) | — | real screen specifications |
+
+Screen metrics that are not in the source data are derived per device class
+(phone / tablet / desktop buckets) — they are plausible, not measured.
+
+---
+
 ## What it actually changes
 
 | Signal | How | Layer |
@@ -22,164 +64,146 @@ the extension has no servers, accounts or telemetry.
 | `User-Agent` + `Sec-CH-UA*` request headers | rewritten with `declarativeNetRequest` | HTTP |
 | `screen.*`, `devicePixelRatio`, window geometry | rewritten from the profile | JS |
 | `navigator.hardwareConcurrency`, `deviceMemory`, `maxTouchPoints` | rewritten from the profile | JS |
-| Canvas 2D read-back (`toDataURL`, `toBlob`, `getImageData`) | deterministic per-pixel noise | JS |
+| Canvas 2D read-back (`toDataURL`, `toBlob`, `getImageData`) | deterministic noise, **seeded by the claimed GPU** | JS |
 | WebGL vendor / renderer / limits / extension list | rewritten from the profile | JS |
-| WebAudio buffer + analyser data | low-amplitude noise | JS |
+| WebAudio buffer + analyser data | low-amplitude noise, **seeded by the claimed hardware** | JS |
 | Timezone (`Date`, `Intl`, `getTimezoneOffset`) | rewritten from the profile | JS |
+| Timer precision (`performance.now`, `Date.now`) | quantised (0.1 ms / 1 ms) | JS |
 | Geolocation + `permissions.query('geolocation')` | fake coordinates | JS |
 | Real geolocation permission | blocked at the browser level | Browser |
-| WebRTC ICE candidate addresses | replaced with the fake public IP, LAN candidates dropped | JS + browser |
-| `document.fonts.check()` | restricted to the profile's font list | JS |
+| WebRTC ICE candidates | replaced with the fake public IP, LAN candidates dropped | JS |
+| WebRTC API itself | optionally removed entirely (`blockWebRTC`) | JS |
+| `document.fonts.check()` | restricted to the **claimed OS's** font list | JS |
 | `navigator.plugins` / `mimeTypes` | optionally replaced | JS |
 | `navigator.getBattery()`, `connection`, `mediaDevices`, `speechSynthesis`, storage quota | optionally replaced | JS |
-| `window.chrome` | removed for non-Chromium profiles | JS |
+| `window.chrome`, `navigator.webdriver` | removed / hidden | JS |
 | **IP address** | routed through the proxy you configure | Network |
 | Per-site profiles | right-click menu / popup | – |
 
-The user agent string, the UA client hints, the platform and the screen are all
-generated from **one** profile object, so the HTTP header and the JavaScript
-value can never contradict each other — which is the mistake that gives most
+The user agent, the UA client hints, the platform, the screen, the fonts and the
+GPU all derive from **one** profile, so the HTTP header and the JavaScript
+value can never contradict each other — the mistake that gives most
 "anti-detect" browsers away.
 
 ---
 
-## What it cannot do (read this before you rely on it)
+## The hard problems, and what is actually possible
 
-These are browser/architecture limits, not missing features:
+Spoofing the surface is the easy half. These are the checks that catch
+professional spoofers, with an honest verdict for each.
 
-- **MAC address.** No website can read your MAC address. The browser never
-  exposes it, and Chrome already randomises the WebRTC device identifier per
-  session. There is nothing for an extension to change, and the extension
-  does not pretend to.
-- **Your real IP.** An extension cannot rewrite the source address of your
-  network interface. Veil hides it by **routing browser traffic through a
-  proxy** you supply (a local VPN client, a SOCKS5/HTTP proxy, …). Without a
-  proxy configured, the destination sees your real IP.
-- **Hardware-level truth.** The GPU *driver* still is what it is; Veil only
-  changes what the page is told about it. A site that can read your hardware
-  through a driver bug (out of scope for a web page) is not covered.
-- **TLS/JA3 and QUIC fingerprints.** These are produced by the network stack,
-  below the extension layer.
-- **The `Accept-Language` request header.** Chromium's
-  `declarativeNetRequest` refuses to modify it. The JavaScript-visible
-  `navigator.languages` *is* spoofed, but the header a server receives is not.
-- **`performance.now()` precision** and font *metrics* are only optionally
-  perturbed (off by default — jittering timing breaks timing-sensitive sites).
-- **The first milliseconds of a brand-new page.** The profile is pushed into
-  the page at `document_start` from the service worker; on the very first load
-  of a site, a script that executes within ~1 ms of parse start can still
-  observe the un-spoofed values. Every subsequent load is consistent. If that
-  matters to you, use a profile that matches your real device (see below).
+### 1. WebGL / canvas rendering artifacts — *partly solvable*
 
----
+Every GPU renders a pixel slightly differently, so a server can render a known
+image and compare. Veil cannot reproduce another GPU's pixels, but it does the
+two things that matter:
 
-## Install
+* **correlation** — the canvas noise is seeded from the claimed GPU renderer
+  and the device, so an "Apple M2" profile always produces the *same* canvas
+  hash and a different GPU produces a different one. Canvas hash, GPU string
+  and audio hash all agree with each other, which is the relationship a real
+  device has.
+* **no software rasteriser** — the options page flags a profile whose renderer
+  string contains `SwiftShader` / `llvmpipe`, because those are the give-away
+  of a virtual machine and cannot be un-detected from inside a page.
 
-**Chrome / Edge (or any Chromium browser)**
+What remains: a server that compares *actual* pixel output of a known test
+image against a database of real GPUs can still tell. That needs a real GPU.
 
-```bash
-./scripts/build.sh          # creates dist/chrome and dist/firefox
-```
+### 2. AudioContext fingerprinting — *partly solvable*
 
-1. Open `chrome://extensions`
-2. Turn on **Developer mode**
-3. **Load unpacked** → select `dist/chrome`
+The sound card's processing chain produces a unique hash. Veil adds stable,
+seeded noise per device (not per read), so the hash is consistent across
+reloads, differs between devices, and differs between an Apple profile and a
+Windows profile. It does not reproduce a specific sound card's exact transfer
+function.
 
-**Firefox**
+### 3. Font metrics — *mostly solvable, and self-reported*
 
-1. Open `about:debugging#/runtime/this-firefox`
-2. **Load Temporary Add-on** → pick `dist/firefox/manifest.json`
+Windows, macOS and Android ship different fonts, so a "macOS" device that
+reports Calibri is caught instantly. Veil gives every OS its real font list
+and only reports a font as available if it is in that list **and** the browser
+can render it.
 
-(The Firefox build is the same code; MV3 + `declarativeNetRequest` requires
-Firefox 128+.)
+Honest limit: if this machine does not have Helvetica Neue installed, text
+drawn into a canvas will still have Windows metrics. The options page shows a
+**consistency** line telling you exactly which fonts are missing, because no
+extension can install system fonts.
 
----
+### 4. JavaScript engine timing — *partly solvable*
 
-## Use it
+Chrome's V8 and Safari's JavaScriptCore solve the same maths at different
+speeds, and changing the user agent does not change the engine. Veil
+quantises `performance.now()` to 0.1 ms and `Date.now()` to 1 ms, which
+destroys the high-resolution timing signal used to fingerprint the engine.
+The engine's *algorithmic* fingerprint (V8 vs JSC) is not changeable from a
+page — if you are running Chrome, claim Chrome.
 
-Open the popup for the quick controls, or the options page
-(`chrome://extensions` → Veil → *Details* → *Extension options*) for everything.
+### 5. TLS / JA3-JA4 fingerprint — **not solvable in an extension**
 
-**Start here:** press **Match this device**. It builds a profile from your real
-screen size, CPU count, memory, timezone and locale, and changes only the
-strings that identify the device model. That is the strongest anti-fingerprinting
-baseline, because a spoofed device whose screen resolution, core count and
-timezone contradict each other is trivially detectable.
+The TLS ClientHello is produced by the network stack below the extension
+layer. If you claim Safari while your ClientHello is Chrome's, a server sees
+the contradiction — and no extension can rewrite a TLS handshake.
 
-From there you can pick a preset (Windows 11 / macOS / Linux / Android /
-iOS), **Randomize** for a fresh consistent identity, or edit any field
-manually.
+Practical mitigation: **claim the browser you are actually running.** Veil's
+defaults do that, and the catalogue is mostly useful for changing the *device
+model* within a browser family rather than pretending to be another browser
+engine. If you need a different TLS fingerprint, that is a browser-level
+project (a hardened browser build), not an extension.
 
-**Hiding your IP**
+### 6. TCP/IP stack fingerprint (TTL, window size, MTU) — **not solvable in an extension**
 
-1. Options → *Proxy* → On
-2. Type = `SOCKS5` (recommended: DNS resolution goes through the proxy too),
-   host + port of your VPN client or proxy server
-3. Apply
+These come from your kernel and network path. A VPN or proxy changes the MTU
+and the TTL sequence, which is how a tunnel is spotted. Veil cannot change
+it; using a mainstream VPN client and keeping QUIC disabled closes most of
+the gap.
 
-Veil then sets the browser's proxy to `fixed_servers` and additionally:
-- rewrites WebRTC candidates so the real IP cannot leak over UDP
-- sets Chromium's `webRTCIPHandlingPolicy` to `disable_non_proxied_udp`
-- blocks the real Geolocation permission so the OS is never asked for a fix
+### 7. WebRTC IP leak — *solved*
 
-Note: **QUIC/UDP traffic** may bypass an HTTP proxy. Use a SOCKS5 proxy or a
-system-wide VPN for complete coverage.
+WebRTC is the classic leak: it bypasses HTTP proxies and hands the real IP to
+the page (and to the STUN server). Veil does three things:
 
-**Per-site profiles** — right-click a page → *Veil — device profile*, or use the
-popup's "use this profile on this site only".
+* rewrites the candidate addresses the page sees,
+* sets Chromium's `webRTCIPHandlingPolicy` to `disable_non_proxied_udp` so no
+  un-proxied UDP candidate is gathered at all,
+* optionally **removes the WebRTC API entirely** (`blockWebRTC`), the way
+  Firefox's `media.peerconnection.enabled=false` does — the only airtight
+  option while proxying.
 
----
+### 8. The IP address itself — *solved, with a proxy*
 
-## How it works
+An extension cannot rewrite the source address of your network interface. It
+hides the IP by routing browser traffic through a proxy you supply, and by
+blocking the two paths that bypass it (WebRTC UDP, real geolocation).
 
-```
-page (MAIN world)          src/content/spoof.js      ← the engine, all overrides
-        ▲  profile JSON
-        │
-isolated content script    src/content/bridge.js      ← fetches + delivers profile
-        ▲
-service worker            src/background/sw.js       ← profile store, HTTP headers,
-                                                       proxy, browser privacy settings
-```
-
-- The **engine** runs in the page's own JavaScript world (so a site cannot tell
-  the difference) and is installed at `document_start`. Every override is a
-  lazy getter, so switching profiles takes effect instantly, in open tabs.
-- The **bridge** lives in the isolated content-script world and hands the
-  profile to the engine over a `CustomEvent`.
-- The **service worker** pushes the profile into the page as early as possible
-  (on navigation commit) and owns the network layer: header rewriting via
-  `declarativeNetRequest`, proxy settings, geolocation blocking and the WebRTC
-  IP-leak policy.
-
-Profile data lives in `chrome.storage.local` only. There is no analytics, no
-remote configuration and no outbound request of any kind.
+**This was the bug in the first release:** the proxy config passed a *string*
+to Chrome's `bypassList`, which must be an **array** — Chrome rejected the
+whole config with "Invalid invocation", the proxy silently never applied, and
+your real IP stayed visible. Firefox additionally needs a completely different
+config shape (`proxyType`/`socks`/`socksVersion`/`proxyDNS`). Veil now builds
+the right shape per browser, reports the **effective** proxy configuration back
+to the UI, surfaces proxy errors from `proxy.onProxyError`, and the test suite
+proves the request really leaves through the proxy.
 
 ---
 
 ## Verify it
 
 ```bash
-# 1. the engine's own assertions, in a real Chromium
-node scripts/verify-engine.mjs        # -> 19/19 checks passed
-
-# 2. the whole extension, loaded into Chromium: JS layer AND wire layer
-node scripts/verify-extension.mjs     # -> 25/25 checks passed
-
-# 3. see what your browser actually sends on the wire
-node scripts/echo-server.js 8787      # then open http://127.0.0.1:8787
+node scripts/verify-engine.mjs      # -> 19/19   engine behaviour in Chromium
+node scripts/verify-extension.mjs   # -> 33/33   the real extension, JS + wire + proxy
+node scripts/echo-server.js 8787    # see the headers your browser really sends
 ```
 
-Script 2 loads `dist/chrome` into a real browser and asserts both layers at
-once — that `navigator.userAgent` matches the profile, that the `User-Agent`
-and `Sec-CH-UA` headers on the wire match it too, that switching the profile
-updates open tabs *and* the headers, and that switching the extension off
-restores the real device.
+The extension suite loads `dist/chrome` into a real Chromium and asserts that
+`navigator.userAgent` matches the profile, that the `User-Agent` and
+`Sec-CH-UA` headers **on the wire** match it too, that switching the profile
+updates open tabs *and* the headers, that the **hard WebRTC block** removes
+`RTCPeerConnection`, that timer precision is quantised, and that a request
+actually arrives at a proxy instead of going direct.
 
-The **test page** (popup → *Test page*) collects every signal a site could
-read — UA, client hints, screen, canvas hash, WebGL renderer, audio hash,
-fonts, timezone, locale, geolocation, WebRTC candidates — and prints the real
-value next to the spoofed one so you can see exactly what is being masked:
+The **test page** (popup → *Test page*) prints every signal a site could read
+next to the value this machine actually has:
 
 ![Fingerprint report](docs/test.png)
 
@@ -190,14 +214,16 @@ value next to the spoofed one so you can see exactly what is being masked:
 ```
 manifest.chrome.json      Chromium MV3 manifest
 manifest.firefox.json     Firefox MV3 manifest
-src/lib/profiles.js       profile model, presets, UA + client-hint generation
+src/lib/profiles.js       profile model, presets, per-OS fonts, UA generation
+src/lib/devices.js        GENERATED device catalogue (55k real devices)
+src/lib/catalog.js        catalogue search + device -> profile
 src/content/spoof.js      MAIN-world engine (every override)
 src/content/bridge.js     isolated-world bridge
 src/background/sw.js      service worker: headers, proxy, privacy, delivery
-src/options/             settings page
+src/options/             settings page (device picker, proxy status, consistency)
 src/popup/               toolbar popup
 test/fingerprint.html    local fingerprint report (real vs spoofed)
-scripts/                 build, icons, header echo server, verification harnesses
+scripts/                 build, catalogue generator, icons, echo server, tests
 docs/                    screenshots
 ```
 
@@ -214,8 +240,10 @@ single profile:
 - screen metrics, `devicePixelRatio` and window geometry
 - hardware hints constrained to the values Chromium actually reports
   (`deviceMemory` ∈ {0.25, 0.5, 1, 2, 4, 8})
-- a timezone that is applied consistently to `Date`, `Intl.DateTimeFormat`,
+- a timezone applied consistently to `Date`, `Intl.DateTimeFormat`,
   `Intl.NumberFormat` and `getTimezoneOffset()` — including DST
+- the font list of the claimed OS
+- canvas and audio seeds derived from the claimed GPU and device
 
 Editing the browser or OS in the options page re-derives all of it; editing the
 user agent by hand leaves your client hints alone, which is deliberate: it lets

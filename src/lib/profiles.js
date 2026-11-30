@@ -43,7 +43,9 @@ export const DEFAULT_FLAGS = {
   spoofTiming: false,     // performance.now() jitter (may break timing-sensitive sites)
   hideChrome: true,       // remove window.chrome for non-Chromium profiles
   hidePlugins: false,     // replace navigator.plugins with a synthetic list
-  hideAutomation: true    // report navigator.webdriver as false
+  hideAutomation: true,   // report navigator.webdriver as false
+  blockWebRTC: false,     // remove RTCPeerConnection entirely (hardest leak fix)
+  normalizeTiming: true   // quantise performance.now()/Date.now() precision
 };
 
 const PLATFORM = {
@@ -74,7 +76,13 @@ const PLATFORM = {
   }
 };
 
-const DEFAULT_FONT_LIST = [
+/**
+ * Real font availability per OS. A profile that claims macOS but reports
+ * Calibri (a Windows font) is exactly the inconsistency that gets a
+ * spoofed browser flagged, so the allowed list follows the claimed OS.
+ */
+const FONTS_BY_OS = {
+  windows: [
   'Arial', 'Arial Black', 'Arial Narrow', 'Arial Rounded MT Bold', 'Calibri', 'Cambria',
   'Cambria Math', 'Candara', 'Comic Sans MS', 'Consolas', 'Constantia', 'Corbel',
   'Courier', 'Courier New', 'Ebrima', 'Franklin Gothic Medium', 'Gabriola', 'Gadugi',
@@ -86,7 +94,43 @@ const DEFAULT_FONT_LIST = [
   'Segoe Print', 'Segoe Script', 'Segoe UI', 'Segoe UI Emoji', 'Segoe UI Historic', 'Segoe UI Symbol',
   'SimSun', 'Sitka', 'Sylfaen', 'Symbol', 'Tahoma', 'Times New Roman', 'Trebuchet MS',
   'Verdana', 'Webdings', 'Wingdings', 'Yu Gothic'
-];
+],
+  macos: [
+    'Arial', 'Arial Black', 'Arial Narrow', 'Arial Rounded MT Bold', 'Avenir', 'Avenir Next',
+    'Baskerville', 'Big Caslon', 'Bodoni 72', 'Bradley Hand', 'Brush Script MT', 'Chalkboard SE',
+    'Charter', 'Cochin', 'Copperplate', 'Courier', 'Courier New', 'Didot', 'Futura',
+    'Geneva', 'Georgia', 'Gill Sans', 'Helvetica', 'Helvetica Neue', 'Herculanum', 'Hoefler Text',
+    'Iowan Old Style', 'Kailasa', 'Kefa', 'Marker Felt', 'Menlo', 'Monaco', 'Noteworthy',
+    'Optima', 'Palatino', 'Papyrus', 'Party LET', 'Phosphate', 'Rockwell', 'Savoye LET',
+    'Seravek', 'SignPainter', 'Skia', 'Snell Roundhand', 'Superclarendon', 'Symbol',
+    'Thonburi', 'Times', 'Times New Roman', 'Trattatello', 'Trebuchet MS', 'Verdana',
+    'Zapfino'
+  ],
+  android: [
+    'Roboto', 'Roboto Condensed', 'Noto Sans', 'Noto Serif', 'Noto Color Emoji',
+    'Noto Sans Display', 'Noto Sans Mono', 'Droid Sans', 'Droid Serif', 'Droid Sans Mono',
+    'Cutive Mono', 'Coming Soon', 'Dancing Script', 'Carrois Gothic SC', 'Roboto Slab',
+    'Lobster', 'Pacifico', 'Playfair Display', 'Raleway', 'Ubuntu', 'Lato', 'Open Sans'
+  ],
+  ios: [
+    'SF Pro Text', 'SF Pro Display', 'Helvetica', 'Helvetica Neue', 'Avenir', 'Avenir Next',
+    'Baskerville', 'Bodoni 72', 'Chalkboard SE', 'Charter', 'Cochin', 'Copperplate',
+    'Courier', 'Courier New', 'Didot', 'Futura', 'Georgia', 'Gill Sans', 'Hoefler Text',
+    'Iowan Old Style', 'Kailasa', 'Kefa', 'Marker Felt', 'Menlo', 'Optima', 'Palatino',
+    'Papyrus', 'Party LET', 'Savoye LET', 'Seravek', 'Snell Roundhand', 'Superclarendon',
+    'Symbol', 'Thonburi', 'Times New Roman', 'Trebuchet MS', 'Verdana', 'Zapfino',
+    'Apple Color Emoji', 'Apple SD Gothic Neo'
+  ],
+  linux: [
+    'DejaVu Sans', 'DejaVu Serif', 'DejaVu Sans Mono', 'Liberation Sans', 'Liberation Serif',
+    'Liberation Mono', 'Noto Sans', 'Noto Serif', 'Ubuntu', 'Ubuntu Condensed', 'Cantarell',
+    'FreeSans', 'FreeSerif', 'Nimbus Sans', 'Nimbus Roman', 'P052', 'Z003', 'URW Bookman',
+    'URW Gothic', 'Standard Symbols PS', 'Webdings', 'Droid Sans', 'Droid Serif',
+    'Droid Sans Mono', 'Noto Color Emoji'
+  ]
+};
+
+const DEFAULT_FONT_LIST = FONTS_BY_OS.windows;
 
 const DEFAULT_WEBGL_EXTENSIONS = [
   'ANGLE_instanced_arrays', 'EXT_blend_minmax', 'EXT_color_buffer_half_float', 'EXT_float_blend',
@@ -149,7 +193,7 @@ function deepMerge(base, extra) {
 }
 
 /** Chrome / Chromium user-agent string for a platform. */
-export function chromiumUA(os, model, browser = 'chrome', mobile = false) {
+export function chromiumUA(os, model, browser = 'chrome', mobile = false, androidVersion = '14') {
   const p = PLATFORM[os] || PLATFORM.windows;
   const v = CHROME_MAJOR;
   let ua;
@@ -161,7 +205,7 @@ export function chromiumUA(os, model, browser = 'chrome', mobile = false) {
       ua = `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Safari/537.36`;
       break;
     case 'android':
-      ua = `Mozilla/5.0 (Linux; Android 15; ${model || 'Pixel 9'}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Mobile Safari/537.36`;
+      ua = `Mozilla/5.0 (Linux; Android ${androidVersion || '14'}; ${model || 'Pixel 9'}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${v}.0.0.0 Mobile Safari/537.36`;
       break;
     case 'ios':
       ua = `Mozilla/5.0 (${model || 'iPhone'}; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1`;
@@ -232,6 +276,7 @@ export function emptyProfile(overrides = {}) {
     os: 'windows',
     mobile: false,
     model: '',
+    androidVersion: '14',
     ua: '',
     appVersion: '',
     platform: 'Win32',
@@ -293,7 +338,7 @@ export function syncProfile(profile) {
 
   if (p.browser === 'safari') p.ua = safariUA(p.os, p.model);
   else if (p.browser === 'firefox') p.ua = firefoxUA(p.os);
-  else p.ua = chromiumUA(p.os, p.model, p.browser, p.mobile);
+  else p.ua = chromiumUA(p.os, p.model, p.browser, p.mobile, p.androidVersion);
 
   // appVersion is the UA without the leading "Mozilla/"
   p.appVersion = p.ua.replace(/^Mozilla\//, '');
@@ -307,13 +352,18 @@ export function syncProfile(profile) {
   p.bitness = plat.bitness;
   p.mobile = p.os === 'android' || p.os === 'ios';
 
+  // The client-hint platform version must agree with the user agent.
+  let platformVersion = plat.platformVersion;
+  if (p.os === 'android') platformVersion = `${p.androidVersion || '14'}.0.0`;
+  if (p.os === 'linux') platformVersion = '';
+
   const brands = brandsFor(p.browser);
   p.uaData = {
     brands,
     fullVersionList: brands.map((b) => ({ brand: b.brand, version: b.version === CHROME_MAJOR ? CHROME_FULL : b.version })),
     mobile: p.mobile,
     platform: plat.uaPlatform,
-    platformVersion: plat.platformVersion,
+    platformVersion,
     architecture: plat.arch,
     bitness: plat.bitness,
     model: p.os === 'android' ? (p.model || 'Pixel 9') : '',
@@ -328,6 +378,10 @@ export function syncProfile(profile) {
   if (p.os === 'android' || p.os === 'ios') p.maxTouchPoints = 5;
   else p.maxTouchPoints = 0;
 
+  // The font list must match the claimed OS, otherwise a "macOS" device
+  // reports Calibri and gets flagged.
+  p.fonts = { enabled: true, allowed: fontsForOS(p.os) };
+
   if (p.browser === 'safari' && p.os === 'macos') {
     p.webgl = { ...p.webgl, ...APPLE_GPU };
     p.speech = { enabled: p.speech?.enabled ?? false, voices: MAC_VOICES.slice() };
@@ -336,7 +390,23 @@ export function syncProfile(profile) {
   if (p.os === 'windows') p.webgl = { ...p.webgl, ...WINDOWS_GPU };
 
   p.flags = { ...DEFAULT_FLAGS, ...(p.flags || {}) };
+
+  // Canvas and audio hashes correlate with the claimed hardware on real
+  // devices (each GPU family renders slightly differently). Deriving the
+  // seeds from the profile keeps that correlation after spoofing.
+  p.hardwareSeed = (hashString(`${p.seed}|${p.webgl.renderer}|${p.os}`) >>> 0) || 1;
+  p.audioSeed = (p.hardwareSeed ^ 0x51ed270b) >>> 0;
+
   return p;
+}
+
+export function hashString(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
 }
 
 function preset(spec) {
@@ -405,6 +475,10 @@ export const PRESETS = [
     webgl: { ...APPLE_GPU }, speech: { enabled: true, voices: MAC_VOICES.slice() }
   })
 ];
+
+export function fontsForOS(os) {
+  return (FONTS_BY_OS[os] || FONTS_BY_OS.windows).slice();
+}
 
 export function getPreset(id) {
   return PRESETS.find((p) => p.id === id) || null;

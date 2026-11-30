@@ -88,6 +88,7 @@
 
   function onProfileApplied() {
     applyChromeVisibility();
+    applyRTCVisibility();
     notifyHost();
   }
 
@@ -143,6 +144,28 @@
   }
 
   function clamp255(v) { return v < 0 ? 0 : v > 255 ? 255 : v; }
+
+  /**
+   * On a real device the canvas hash and the audio hash are functions of the
+   * GPU / sound card, not of the user. Deriving the seeds from the claimed
+   * hardware keeps that correlation after spoofing: an "Apple M2" profile
+   * always produces the same canvas hash, and a different GPU produces a
+   * different one.
+   */
+  function hardwareSeed(p) {
+    if (!p) return 1;
+    if (p.hardwareSeed) return p.hardwareSeed >>> 0;
+    var h = 0x811c9dc5;
+    var str = String(p.seed || 1) + '|' + String(p.webgl && p.webgl.renderer) + '|' + String(p.os);
+    for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+    return (h >>> 0) || 1;
+  }
+
+  function audioSeed(p) {
+    if (!p) return 1;
+    if (p.audioSeed) return p.audioSeed >>> 0;
+    return (hardwareSeed(p) ^ 0x51ed270b) >>> 0;
+  }
 
   /* ------------------------------------------------------------------ *
    * Navigator
@@ -516,7 +539,7 @@
         var res = orig.apply(this, arguments);
         var p = P();
         if (p && p.flags.spoofCanvas && p.canvas.enabled && res && res.data) {
-          addNoise(res.data, res.width, res.height, p.seed, p.canvas.strength);
+          addNoise(res.data, res.width, res.height, hardwareSeed(p), p.canvas.strength);
         }
         return res;
       };
@@ -529,7 +552,7 @@
       ctx.drawImage(source, 0, 0);
       var img = origGetImageData.call(ctx, 0, 0, w, h);
       var p = P();
-      addNoise(img.data, w, h, p.seed, p.canvas.strength);
+      addNoise(img.data, w, h, hardwareSeed(p), p.canvas.strength);
       var out = document.createElement('canvas');
       out.width = w; out.height = h;
       out.getContext('2d').putImageData(img, 0, 0);
@@ -578,7 +601,7 @@
                 var ctx = tmp.getContext('2d');
                 ctx.drawImage(bmp, 0, 0);
                 var img = origGetImageData.call(ctx, 0, 0, w, h);
-                addNoise(img.data, w, h, p.seed, p.canvas.strength);
+                addNoise(img.data, w, h, hardwareSeed(p), p.canvas.strength);
                 tmp.getContext('2d').putImageData(img, 0, 0);
                 return tmp.convertToBlob.apply(tmp, args);
               });
@@ -655,7 +678,7 @@
         var p = P();
         if (p && p.flags.spoofAudio && p.audio.enabled && data && !data.__veil) {
           try {
-            var rnd = mulberry32(((p.seed || 1) ^ 0x9e3779b9) >>> 0);
+            var rnd = mulberry32((audioSeed(p) ^ 0x9e3779b9) >>> 0);
             var s = p.audio.strength;
             for (var i = 0; i < data.length; i++) data[i] += (rnd() * 2 - 1) * s;
             Object.defineProperty(data, '__veil', { value: true, enumerable: false, configurable: true });
@@ -673,7 +696,7 @@
             var p = P();
             if (p && p.flags.spoofAudio && p.audio.enabled && array && array.length) {
               try {
-                var rnd = mulberry32(((p.seed || 1) ^ 0x51ed270b) >>> 0);
+                var rnd = mulberry32((audioSeed(p) ^ 0x2f6e2b1d) >>> 0);
                 var s = p.audio.strength * (name.indexOf('Byte') >= 0 ? 255 : 1);
                 for (var i = 0; i < array.length; i++) {
                   array[i] = name.indexOf('Byte') >= 0
@@ -898,6 +921,32 @@
   /* ------------------------------------------------------------------ *
    * WebRTC
    * ------------------------------------------------------------------ */
+  var RTC_GLOBALS = ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel',
+    'RTCSessionDescription', 'RTCIceCandidate', 'RTCIceTransport', 'RTCRtpTransceiver',
+    'RTCSctpTransport'];
+  var RTC_ORIGINALS = null;
+
+  function captureRTC() {
+    if (RTC_ORIGINALS) return;
+    RTC_ORIGINALS = {};
+    RTC_GLOBALS.forEach(function (name) { RTC_ORIGINALS[name] = window[name]; });
+  }
+
+  /** Hard block / restore of the whole WebRTC API, driven by the profile. */
+  function applyRTCVisibility() {
+    captureRTC();
+    var p = P();
+    var block = !!(p && p.flags && p.flags.blockWebRTC);
+    RTC_GLOBALS.forEach(function (name) {
+      try {
+        if (block) {
+          delete window[name];
+        } else if (window[name] === undefined && RTC_ORIGINALS[name] !== undefined) {
+          window[name] = RTC_ORIGINALS[name];
+        }
+      } catch (e) { /* ignore */ }
+    });
+  }
   function rewriteSdp(sdp, p) {
     var fakeIp = p.webRTC.publicIp || '203.0.113.45';
     var lines = sdp.split(/\r\n|\n/);
@@ -923,6 +972,8 @@
 
   function installWebRTC() {
     if (!window.RTCPeerConnection) return;
+
+    // Hard blocking is applied when the profile arrives (see applyRTCVisibility).
     wrapMethod(RTCPeerConnection.prototype, 'setLocalDescription', function (orig) {
       return function (desc) {
         var p = P();
@@ -961,11 +1012,16 @@
         var m = /^\s*(?:normal|small-caps)?\s*(?:[\d.]+(?:px|pt|em|rem|%)?\s+)?(?:["']?)([^"']+?)["']?\s*(?:,|$)/.exec(text);
         var family = (m ? m[1] : text).trim().toLowerCase();
         if (!family) return orig.apply(this, arguments);
+        // A font is only reported as available when it belongs to the
+        // claimed OS *and* the browser can actually render it — claiming a
+        // font you do not have is exactly what font-metric checks catch.
         var allowed = (p.fonts && p.fonts.allowed) || [];
+        var listed = false;
         for (var i = 0; i < allowed.length; i++) {
-          if (family.indexOf(String(allowed[i]).toLowerCase()) >= 0) return true;
+          if (family.indexOf(String(allowed[i]).toLowerCase()) >= 0) { listed = true; break; }
         }
-        return false;
+        if (!listed) return false;
+        return orig.apply(this, arguments);
       };
     });
   }
@@ -993,12 +1049,33 @@
    * ------------------------------------------------------------------ */
   function installTiming() {
     if (!window.Performance) return;
+
+    // Quantise the clock so the execution-speed fingerprint of the JS engine
+    // cannot be reconstructed from timer resolution.
+    wrapMethod(Performance.prototype, 'now', function (orig) {
+      return function () {
+        var p = P();
+        if (!p || !p.flags.normalizeTiming) return orig.apply(this, arguments);
+        var v = orig.apply(this, arguments);
+        return Math.floor(v * 10) / 10; // 0.1 ms resolution
+      };
+    });
+
+    wrapMethod(Date, 'now', function (orig) {
+      return function () {
+        var p = P();
+        if (!p || !p.flags.normalizeTiming) return orig.apply(this, arguments);
+        return Math.floor(orig.apply(this, arguments)); // 1 ms resolution
+      };
+    });
+
+    // Optional jitter (off by default: it can break timing-sensitive sites).
     wrapMethod(Performance.prototype, 'now', function (orig) {
       return function () {
         var p = P();
         if (!p || !p.flags.spoofTiming) return orig.apply(this, arguments);
         var v = orig.apply(this, arguments);
-        var rnd = mulberry32(((p.seed || 1) ^ Math.floor(v)) >>> 0);
+        var rnd = mulberry32((hardwareSeed(p) ^ Math.floor(v)) >>> 0);
         return v + rnd() * 0.8;
       };
     });
@@ -1046,6 +1123,7 @@
     installAudio();
     installTime();
     installGeolocation();
+    captureRTC();
     installWebRTC();
     installFonts();
     installSpeech();
@@ -1053,6 +1131,35 @@
 
     var api = {
       setConfig: setConfig,
+      /**
+       * Reports what the current machine cannot honestly imitate: fonts the
+       * claimed OS would have but this system does not, and whether the
+       * claimed GPU is a software rasteriser.
+       */
+      diagnose: function () {
+        var p = P();
+        var out = { enabled: !!p, missingFonts: [], fontCount: 0, softwareGpu: false, notes: [] };
+        if (!p) return out;
+        var allowed = (p.fonts && p.fonts.allowed) || [];
+        out.fontCount = allowed.length;
+        var renderer = String((p.webgl && p.webgl.renderer) || '');
+        if (/swiftshader|llvmpipe|software/i.test(renderer)) {
+          out.softwareGpu = true;
+          out.notes.push('The claimed GPU renderer is a software rasteriser (SwiftShader/llvmpipe) - a server that renders and compares pixels can tell.');
+        }
+        try {
+          var probe = ['Helvetica Neue', 'Calibri', 'Roboto', 'DejaVu Sans', 'Menlo', 'Segoe UI'];
+          allowed.slice(0, 400).forEach(function (f) {
+            if (probe.indexOf(f) === -1) return;
+            try { if (!document.fonts.check('12px "' + f + '"')) out.missingFonts.push(f); } catch (e) { /* ignore */ }
+          });
+          if (out.missingFonts.length) {
+            out.notes.push('This system does not have ' + out.missingFonts.join(', ') +
+              ' installed, so text rendered into a canvas will not match a real ' + p.os + ' device.');
+          }
+        } catch (e) { /* ignore */ }
+        return out;
+      },
       getConfig: function () { return state.cfg; },
       getState: function () { return { applied: state.applied, generation: state.generation, enabled: !!state.cfg }; },
       ping: function () { return true; }
