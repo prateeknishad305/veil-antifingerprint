@@ -13,6 +13,23 @@ the extension has no servers, accounts or telemetry.
 
 ---
 
+## Releases
+
+Prebuilt, ready-to-load bundles are committed in this repository:
+
+| File | Size | SHA-256 (first 16) |
+|---|---|---|
+| [`release/veil-chrome-1.0.0.zip`](release/veil-chrome-1.0.0.zip) | 622 KB | `76a62cd39c8549ff` |
+| [`release/veil-firefox-1.0.0.zip`](release/veil-firefox-1.0.0.zip) | 622 KB | `91a6983bca8832a5` |
+
+Full checksums are in [`release/SHA256SUMS`](release/SHA256SUMS) — verify with
+`sha256sum -c release/SHA256SUMS` after downloading.
+
+The Chrome bundle can be loaded unpacked (extract, then *Load unpacked* /
+*Load temporary add-on*) or uploaded to the Chrome Web Store as-is.
+
+---
+
 ## Quick start
 
 ```bash
