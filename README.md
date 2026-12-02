@@ -25,6 +25,11 @@ Prebuilt, ready-to-load bundles are committed in this repository:
 Full checksums are in [`release/SHA256SUMS`](release/SHA256SUMS) — verify with
 `sha256sum -c release/SHA256SUMS` after downloading.
 
+> The bundles committed here are **1.0.0**. The source tree is **1.1.0** — it
+> adds the device-identity layer (section 9) — so rebuild it with
+> `./scripts/build.sh` or take the 1.1.0 bundle from the release page. The
+> committed 1.0.0 zip predates that layer.
+
 The Chrome bundle can be loaded unpacked (extract, then *Load unpacked* /
 *Load temporary add-on*) or uploaded to the Chrome Web Store as-is.
 
@@ -93,6 +98,15 @@ Screen metrics that are not in the source data are derived per device class
 | `document.fonts.check()` | restricted to the **claimed OS's** font list | JS |
 | `navigator.plugins` / `mimeTypes` | optionally replaced | JS |
 | `navigator.getBattery()`, `connection`, `mediaDevices`, `speechSynthesis`, storage quota | optionally replaced | JS |
+| Paired hardware (`navigator.usb` / `hid` / `bluetooth` / `serial`) | lists emptied, requests rejected | JS |
+| Camera & microphone list (`enumerateDevices`) | neutral device list, empty labels, stable ids | JS |
+| Screen posture (`devicePosture`) and `screen.orientation` | follows the claimed device class | JS |
+| Motion sensors (`deviceorientation`, `devicemotion`) | suppressed on desktop, fixed values on phones | JS |
+| Appearance (`prefers-color-scheme`, `-reduced-motion`, `-contrast`, `forced-colors`) | constant values, mirrored in the request headers | JS + HTTP |
+| Permission states (`permissions.query`) | reported as `prompt`, never `granted` | JS |
+| Security key / platform authenticator (WebAuthn) | hidden, AAGUID blanked in unsigned attestation | JS |
+| Ads `Topic` header, `DNT`, `Sec-GPC` | stripped from every request | HTTP |
+| `Sec-CH-UA-Form-Factors`, `Sec-CH-Prefers-*` | rewritten from the profile | HTTP |
 | `window.chrome`, `navigator.webdriver` | removed / hidden | JS |
 | **IP address** | routed through the proxy you configure | Network |
 | Per-site profiles | right-click menu / popup | – |
@@ -202,13 +216,43 @@ the right shape per browser, reports the **effective** proxy configuration back
 to the UI, surfaces proxy errors from `proxy.onProxyError`, and the test suite
 proves the request really leaves through the proxy.
 
+### 9. Device identifiers — IMEI, Android ID, phone number — **not reachable from a web page**
+
+This is the one people keep asking for, so it gets a straight answer: a web
+page **cannot** read your IMEI, your Android ID or your phone number, and no
+extension can change them *for a site* — because they are never handed to the
+site in the first place.
+
+* The IMEI sits behind the native telephony API. Since Android 10 it is not
+  even readable by ordinary apps, and it has never been exposed to web
+  content.
+* The Android ID and the advertising ID are native identifiers too. There is
+  no web API for any of them.
+
+What a site *does* get is the hardware around those identifiers — and that is
+what Veil now covers:
+
+| Surface | What it used to leak | Now |
+|---|---|---|
+| `navigator.usb/hid/bluetooth/serial` | the model names of your paired gear | empty lists, requests rejected |
+| `enumerateDevices()` | your camera's real name | neutral list, empty labels, stable ids |
+| WebAuthn | the security-key model via the AAGUID | authenticator hidden, AAGUID blanked |
+| `devicePosture` / `screen.orientation` | fold state, tablet vs phone | follows the claimed device |
+| `deviceorientation` / `devicemotion` | raw sensor readings | suppressed on desktop, fixed on phones |
+| `permissions.query` | which permissions you already granted | always `prompt` |
+| `Sec-CH-UA-Form-Factors`, `Sec-CH-Prefers-*` | form factor, colour scheme | rewritten from the profile |
+| `Topic` header | Chrome's ad-tracking topic id | stripped |
+
+What stays visible: the **IP address** (use the proxy), the **TLS/JA3**
+fingerprint of the real browser, and the fact that a real person is typing.
+
 ---
 
 ## Verify it
 
 ```bash
-node scripts/verify-engine.mjs      # -> 19/19   engine behaviour in Chromium
-node scripts/verify-extension.mjs   # -> 33/33   the real extension, JS + wire + proxy
+node scripts/verify-engine.mjs      # -> 32/32   engine behaviour in Chromium
+node scripts/verify-extension.mjs   # -> 43/43   the real extension, JS + wire + proxy
 node scripts/echo-server.js 8787    # see the headers your browser really sends
 ```
 
@@ -232,7 +276,7 @@ next to the value this machine actually has:
 manifest.chrome.json      Chromium MV3 manifest
 manifest.firefox.json     Firefox MV3 manifest
 src/lib/profiles.js       profile model, presets, per-OS fonts, UA generation
-src/lib/devices.js        GENERATED device catalogue (55k real devices)
+src/lib/devices/         GENERATED device catalogue (55k real devices, 10 chunks)
 src/lib/catalog.js        catalogue search + device -> profile
 src/content/spoof.js      MAIN-world engine (every override)
 src/content/bridge.js     isolated-world bridge

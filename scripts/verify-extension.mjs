@@ -90,7 +90,7 @@ await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
 await page.waitForTimeout(900);
 
 /* --- the JavaScript view --- */
-const jsView = await page.evaluate(() => ({
+const jsView = await page.evaluate(async () => ({
   ua: navigator.userAgent,
   platform: navigator.platform,
   vendor: navigator.vendor,
@@ -99,7 +99,15 @@ const jsView = await page.evaluate(() => ({
   tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
   offset: new Date().getTimezoneOffset(),
   cores: navigator.hardwareConcurrency,
-  engine: window[Symbol.for('veil.engine')] ? window[Symbol.for('veil.engine')].getState() : null
+  engine: window[Symbol.for('veil.engine')] ? window[Symbol.for('veil.engine')].getState() : null,
+  appearance: {
+    light: window.matchMedia('(prefers-color-scheme: light)').matches,
+    dark: window.matchMedia('(prefers-color-scheme: dark)').matches
+  },
+  cameraPermission: await navigator.permissions.query({ name: 'camera' }).then((p) => p.state).catch(() => 'ERR'),
+  mediaDevices: await navigator.mediaDevices.enumerateDevices().then((l) => l.length).catch(() => -1),
+  posture: 'devicePosture' in navigator ? navigator.devicePosture.type : 'absent',
+  usbDevices: await (navigator.usb ? navigator.usb.getDevices() : Promise.resolve([])).then((l) => l.length).catch(() => -1)
 }));
 
 /* --- the wire view: fetch from inside the page so DNR rewrites the request --- */
@@ -253,6 +261,16 @@ check('HTTP Sec-CH-UA rewritten', /Google Chrome/.test(line('sec-ch-ua')), line(
 check('HTTP Sec-CH-UA-Mobile present', line('sec-ch-ua-mobile') !== '(absent)', line('sec-ch-ua-mobile'));
 check('HTTP Sec-CH-UA-Platform rewritten', /Windows/.test(line('sec-ch-ua-platform')), line('sec-ch-ua-platform'));
 check('Accept-Language untouched (browser restriction)', line('accept-language') !== '(absent)', line('accept-language'));
+check('HTTP Sec-CH-UA-Form-Factors rewritten', /Desktop/i.test(line('sec-ch-ua-form-factors')), line('sec-ch-ua-form-factors'));
+check('HTTP Sec-CH-Prefers-Color-Scheme rewritten', /light/i.test(line('sec-ch-prefers-color-scheme')), line('sec-ch-prefers-color-scheme'));
+check('HTTP Sec-CH-Prefers-Reduced-Motion rewritten', /no-preference/i.test(line('sec-ch-prefers-reduced-motion')), line('sec-ch-prefers-reduced-motion'));
+check('Ads Topic header stripped', line('topic') === '(absent)', line('topic'));
+check('privacy toggles not leaked', line('dnt') === '(absent)' && line('sec-gpc') === '(absent)', line('dnt') + ' / ' + line('sec-gpc'));
+check('appearance consistent in the page', jsView.appearance.light === true && jsView.appearance.dark === false, JSON.stringify(jsView.appearance));
+check('camera permission reported as prompt', jsView.cameraPermission === 'prompt', jsView.cameraPermission);
+check('media device list neutralised', jsView.mediaDevices === 2, String(jsView.mediaDevices));
+check('paired device list empty', jsView.usbDevices === 0, String(jsView.usbDevices));
+check('posture flat on a desktop profile', jsView.posture === 'continuous', jsView.posture);
 
 /* --- reactive path --- */
 check('profile switch reaches the open tab (UA)', afterSwitch.ua === macProfile.ua, afterSwitch.ua);

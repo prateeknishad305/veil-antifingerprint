@@ -168,6 +168,46 @@ function headerRules(profile) {
     });
   }
 
+  // The Ads Topics header carries a random per-profile id for the ad
+  // tracking topic. It belongs to the real browser, not to the claimed
+  // device, so it never leaves the machine.
+  requestHeaders.push({ header: 'topic', operation: 'remove' });
+
+  if (chromium) {
+    // Chrome only sends the privacy toggles when the user switched them on.
+    requestHeaders.push({ header: 'dnt', operation: 'remove' });
+    requestHeaders.push({ header: 'sec-gpc', operation: 'remove' });
+
+    const formFactors = (p.uaData && p.uaData.formFactors) || ['Desktop'];
+    requestHeaders.push({
+      header: 'sec-ch-ua-form-factors',
+      operation: 'set',
+      value: '"' + formFactors.join(', ') + '"'
+    });
+
+    // The user-preference hints have to agree with the values the page sees
+    // through matchMedia, otherwise the two layers contradict each other.
+    const appearance = p.appearance || {};
+    requestHeaders.push({
+      header: 'sec-ch-prefers-color-scheme',
+      operation: 'set',
+      value: '"' + (appearance['prefers-color-scheme'] || 'light') + '"'
+    });
+    requestHeaders.push({
+      header: 'sec-ch-prefers-reduced-motion',
+      operation: 'set',
+      value: '"' + (appearance['prefers-reduced-motion'] || 'no-preference') + '"'
+    });
+  } else if (p.browser === 'firefox') {
+    // Firefox 135 dropped DNT and signals Global Privacy Control instead.
+    requestHeaders.push({ header: 'sec-gpc', operation: 'set', value: '1' });
+    requestHeaders.push({ header: 'dnt', operation: 'remove' });
+  } else {
+    // Safari sends neither DNT nor GPC.
+    requestHeaders.push({ header: 'dnt', operation: 'remove' });
+    requestHeaders.push({ header: 'sec-gpc', operation: 'remove' });
+  }
+
   return requestHeaders;
 }
 

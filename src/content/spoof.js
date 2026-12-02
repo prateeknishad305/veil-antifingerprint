@@ -59,7 +59,10 @@
       screenX: window.screenX, screenY: window.screenY,
       screenLeft: window.screenLeft, screenTop: window.screenTop,
       innerWidth: window.innerWidth, innerHeight: window.innerHeight,
-      webdriverFlag: nav.webdriver
+      webdriverFlag: nav.webdriver,
+      devicePosture: nav.devicePosture,
+      orientationAngle: (screen.orientation && screen.orientation.angle) || 0,
+      orientationType: (screen.orientation && screen.orientation.type) || 'landscape-primary'
     };
   }
 
@@ -89,6 +92,7 @@
   function onProfileApplied() {
     applyChromeVisibility();
     applyRTCVisibility();
+    applyPostureExposure();
     notifyHost();
   }
 
@@ -311,10 +315,11 @@
       wrapMethod(MediaDevices.prototype, 'enumerateDevices', function (orig) {
         return function () {
           var p = P();
-          if (!p || !p.flags.spoofDevices || !p.devices || !p.devices.list || !p.devices.list.length) {
+          if (!p || !p.flags.spoofDevices) {
             return orig.apply(this, arguments);
           }
-          return Promise.resolve(p.devices.list.map(function (d) {
+          var list = (p.devices && p.devices.list) || [];
+          return Promise.resolve(list.map(function (d) {
             return {
               deviceId: d.deviceId || '',
               kind: d.kind || 'audioinput',
@@ -1103,6 +1108,474 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * Device identity surfaces
+   *
+   * The IMEI, the Android ID and the phone number are native identifiers:
+   * no web page can read them, so there is nothing for an extension to
+   * spoof there. What a page *can* read are the hardware identifiers next
+   * to them - paired Bluetooth/USB/HID devices, camera labels, the model
+   * of the security key, screen posture, sensor readings and the
+   * permission states a previous visit left behind. Those are what this
+   * section rewrites.
+   * ------------------------------------------------------------------ */
+
+  function installPairedDevices() {
+    function hideList(proto, name) {
+      if (!proto) return;
+      wrapMethod(proto, name, function () {
+        return function () { return Promise.resolve([]); };
+      });
+    }
+    function rejectRequest(proto, name) {
+      if (!proto) return;
+      wrapMethod(proto, name, function () {
+        return function () {
+          try {
+            return Promise.reject(new DOMException('No matching device found.', 'NotFoundError'));
+          } catch (e) {
+            return Promise.reject(new Error('No matching device found.'));
+          }
+        };
+      });
+    }
+
+    // A paired device list names the real hardware ("Galaxy Buds3 Pro",
+    // "Pixel Watch 3", "Keychron K3") and survives across sites.
+    if (window.USB) {
+      hideList(USB.prototype, 'getDevices');
+      hideList(USB.prototype, 'getPorts');
+      rejectRequest(USB.prototype, 'requestDevice');
+      rejectRequest(USB.prototype, 'requestPort');
+    }
+    if (window.HID) {
+      hideList(HID.prototype, 'getDevices');
+      rejectRequest(HID.prototype, 'requestDevice');
+    }
+    if (window.Bluetooth) {
+      hideList(Bluetooth.prototype, 'getDevices');
+      rejectRequest(Bluetooth.prototype, 'requestDevice');
+    }
+    if (window.Serial) {
+      hideList(Serial.prototype, 'getPorts');
+      rejectRequest(Serial.prototype, 'requestPort');
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Appearance preferences (colour scheme, motion, contrast)
+   * ------------------------------------------------------------------ */
+
+  var APPEARANCE_FEATURES = [
+    'prefers-color-scheme',
+    'prefers-reduced-motion',
+    'prefers-contrast',
+    'prefers-reduced-data',
+    'forced-colors',
+    'inverted-colors'
+  ];
+
+  function appearanceValue(p, feature) {
+    var a = (p && p.appearance) || {};
+    if (Object.prototype.hasOwnProperty.call(a, feature)) return a[feature];
+    return 'no-preference';
+  }
+
+  function makeMediaQueryList(query, matches) {
+    var listeners = [];
+    var mql = {
+      media: String(query),
+      matches: !!matches,
+      onchange: null,
+      addListener: function (fn) { if (typeof fn === 'function') listeners.push(fn); },
+      removeListener: function (fn) {
+        var i = listeners.indexOf(fn);
+        if (i !== -1) listeners.splice(i, 1);
+      },
+      addEventListener: function (type, fn) {
+        if (type === 'change' && typeof fn === 'function') listeners.push(fn);
+      },
+      removeEventListener: function (type, fn) {
+        if (type !== 'change') return;
+        var i = listeners.indexOf(fn);
+        if (i !== -1) listeners.splice(i, 1);
+      },
+      dispatchEvent: function () { return true; },
+      toJSON: function () { return { media: mql.media, matches: mql.matches }; }
+    };
+    return mql;
+  }
+
+  function installAppearance() {
+    var orig = window.matchMedia;
+    if (typeof orig !== 'function') return;
+
+    function evaluate(query) {
+      var p = P();
+      var q = String(query || '').toLowerCase();
+      var feature = null;
+      for (var i = 0; i < APPEARANCE_FEATURES.length; i++) {
+        if (q.indexOf(APPEARANCE_FEATURES[i]) !== -1) { feature = APPEARANCE_FEATURES[i]; break; }
+      }
+      if (!feature) return null;
+
+      var value = appearanceValue(p, feature);
+      var re = new RegExp('\\(\\s*' + feature + '\\s*:\\s*([a-z-]+)\\s*\\)');
+      var m = q.match(re);
+      var wanted = m ? m[1] : null;
+      var featureMatches;
+      if (wanted) {
+        featureMatches = (wanted === 'no-preference') ? (value === 'no-preference') : (value === wanted);
+      } else {
+        featureMatches = !(value === 'no-preference' || value === 'none');
+      }
+
+      // The rest of a compound query is evaluated by the real implementation.
+      var rest = q.replace(re, ' ').replace(/\(\s*\)/g, ' ').replace(/\s+/g, ' ').trim();
+      var negate = false;
+      if (rest.indexOf('not ') === 0) { negate = true; rest = rest.slice(4).trim(); }
+      if (rest.indexOf('and ') === 0) rest = rest.slice(4).trim();
+      if (rest.indexOf('or ') === 0) rest = rest.slice(3).trim();
+      var restMatches = true;
+      if (rest) {
+        try { restMatches = !!orig.call(window, rest).matches; } catch (e) { restMatches = true; }
+      }
+      return negate ? (!featureMatches && restMatches) : (featureMatches && restMatches);
+    }
+
+    try {
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: function (query) {
+          var p = P();
+          if (!p || !p.flags.spoofAppearance) return orig.call(window, query);
+          var result = evaluate(query);
+          if (result === null) return orig.call(window, query);
+          return makeMediaQueryList(query, result);
+        }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Posture: foldable state and screen orientation
+   * ------------------------------------------------------------------ */
+
+  var POSTURE_DESCRIPTOR = null;
+
+  function postureGetter() {
+    return function () {
+      var p = P();
+      if (!p || !p.flags.spoofPosture) return REAL.devicePosture;
+      var posture = p.posture || {};
+      // Only a foldable is ever "folded"; a flat device reports
+      // "continuous", whatever the real machine looks like.
+      var type = p.mobile ? (posture.type || 'continuous') : 'continuous';
+      return {
+        type: type,
+        onchange: null,
+        addEventListener: function () {},
+        removeEventListener: function () {}
+      };
+    };
+  }
+
+  function installPostureGetter() {
+    patch(Navigator.prototype, 'devicePosture', postureGetter());
+  }
+
+  function installPosture() {
+    POSTURE_DESCRIPTOR = Object.getOwnPropertyDescriptor(Navigator.prototype, 'devicePosture');
+    installPostureGetter();
+
+    if (window.ScreenOrientation && ScreenOrientation.prototype) {
+      patch(ScreenOrientation.prototype, 'angle', function () {
+        var p = P();
+        if (!p || !p.flags.spoofPosture) return REAL.orientationAngle;
+        var posture = p.posture || {};
+        return typeof posture.angle === 'number' ? posture.angle : 0;
+      });
+      patch(ScreenOrientation.prototype, 'type', function () {
+        var p = P();
+        if (!p || !p.flags.spoofPosture) return REAL.orientationType;
+        var posture = p.posture || {};
+        return posture.orientation || 'landscape-primary';
+      });
+    }
+  }
+
+  /**
+   * Chrome only exposes navigator.devicePosture on foldables and tablets.
+   * A desktop profile must not have the property at all, otherwise the
+   * mere presence of the API gives the claim away.
+   */
+  function applyPostureExposure() {
+    var p = P();
+    if (!p) {
+      // Extension switched off: hand the page its own property back.
+      try {
+        if (POSTURE_DESCRIPTOR) {
+          Object.defineProperty(Navigator.prototype, 'devicePosture', POSTURE_DESCRIPTOR);
+        } else {
+          delete Navigator.prototype.devicePosture;
+        }
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    var chromium = p.browser === 'chrome' || p.browser === 'edge' ||
+      p.browser === 'brave' || p.browser === 'opera';
+    if (chromium && p.flags.spoofPosture) {
+      // Chromium ships the Device Posture API on every platform.
+      installPostureGetter();
+      return;
+    }
+    // Firefox and Safari do not implement it at all.
+    try { delete Navigator.prototype.devicePosture; } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Motion sensors
+   * ------------------------------------------------------------------ */
+
+  function overrideEventValue(ev, name, value) {
+    try {
+      Object.defineProperty(ev, name, {
+        configurable: true,
+        enumerable: true,
+        get: function () { return value; }
+      });
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function installMotion() {
+    try {
+      window.addEventListener('deviceorientation', function (ev) {
+        var p = P();
+        if (!p || !p.flags.spoofMotion) return;
+        if (!p.mobile) {
+          // A desktop has no orientation sensor at all.
+          try { ev.stopImmediatePropagation(); } catch (e) { /* ignore */ }
+          return;
+        }
+        var o = (p.motion && p.motion.orientation) || {};
+        overrideEventValue(ev, 'alpha', o.alpha || 0);
+        overrideEventValue(ev, 'beta', o.beta || 0);
+        overrideEventValue(ev, 'gamma', o.gamma || 0);
+        overrideEventValue(ev, 'absolute', o.absolute !== false);
+      }, true);
+
+      window.addEventListener('devicemotion', function (ev) {
+        var p = P();
+        if (!p || !p.flags.spoofMotion) return;
+        if (!p.mobile) {
+          try { ev.stopImmediatePropagation(); } catch (e) { /* ignore */ }
+          return;
+        }
+        var a = (p.motion && p.motion.acceleration) || {};
+        var x = a.x || 0;
+        var y = a.y || 0;
+        var z = a.z || 0;
+        overrideEventValue(ev, 'acceleration', { x: x, y: y, z: z });
+        overrideEventValue(ev, 'accelerationIncludingGravity', { x: x, y: y, z: z - 9.81 });
+        overrideEventValue(ev, 'rotationRate', { alpha: 0, beta: 0, gamma: 0 });
+        overrideEventValue(ev, 'interval', 16);
+      }, true);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Permission states
+   *
+   * "granted" for the camera means the user already allowed this site to
+   * use it, which is a strong signal that the browser is a real, used
+   * one. Every permission is reported as "prompt" instead.
+   * ------------------------------------------------------------------ */
+
+  var GENERIC_PERMISSIONS = [
+    'accelerometer', 'accessibility-events', 'ambient-light-sensor', 'background-sync',
+    'bluetooth', 'camera', 'capture-handler', 'clipboard-read', 'clipboard-write',
+    'display-capture', 'gyroscope', 'idle-detection', 'local-fonts', 'magnetometer',
+    'microphone', 'midi', 'nfc', 'notifications', 'payment-handler', 'persistent-storage',
+    'push', 'screen-wake-lock', 'sensor', 'speaker-selection', 'storage-access',
+    'top-level-storage-access', 'window-management', 'window-placement'
+  ];
+
+  function installPermissions() {
+    if (!window.Permissions) return;
+    wrapMethod(Permissions.prototype, 'query', function (orig) {
+      return function (desc) {
+        var p = P();
+        if (p && p.flags.spoofPermissionState && desc && desc.name) {
+          var name = String(desc.name);
+          // 'geolocation' is owned by the geolocation patch.
+          if (name !== 'geolocation' && GENERIC_PERMISSIONS.indexOf(name) !== -1) {
+            return Promise.resolve({ state: 'prompt', name: name, onchange: null });
+          }
+        }
+        return orig.apply(this, arguments);
+      };
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * WebAuthn: the security key / platform authenticator
+   *
+   * The AAGUID identifies the authenticator model exactly ("Google Titan",
+   * "YubiKey 5", "Windows Hello"). Unsigned ("none") attestation can be
+   * edited safely; a signed one is covered by the signature, so it is
+   * left alone rather than breaking the site's verification.
+   * ------------------------------------------------------------------ */
+
+  function readCborHead(bytes, i) {
+    if (i >= bytes.length) return null;
+    var b = bytes[i];
+    var major = b >> 5;
+    var ai = b & 31;
+    var len = 0;
+    i += 1;
+    if (ai < 24) { len = ai; }
+    else if (ai === 24) { if (i + 1 > bytes.length) return null; len = bytes[i]; i += 1; }
+    else if (ai === 25) { if (i + 2 > bytes.length) return null; len = (bytes[i] << 8) | bytes[i + 1]; i += 2; }
+    else if (ai === 26) {
+      if (i + 4 > bytes.length) return null;
+      len = bytes[i] * 16777216 + (bytes[i + 1] << 16) + (bytes[i + 2] << 8) + bytes[i + 3];
+      i += 4;
+    } else { return null; }
+    return { major: major, len: len, next: i };
+  }
+
+  function skipCborValue(bytes, head) {
+    var i = head.next;
+    var len = head.len;
+    var n;
+    var h;
+    switch (head.major) {
+      case 0: case 1: return i;
+      case 2: case 3: return i + len;
+      case 4:
+        for (n = 0; n < len; n++) {
+          h = readCborHead(bytes, i);
+          if (!h) return -1;
+          i = skipCborValue(bytes, h);
+          if (i < 0) return -1;
+        }
+        return i;
+      case 5:
+        for (n = 0; n < len * 2; n++) {
+          h = readCborHead(bytes, i);
+          if (!h) return -1;
+          i = skipCborValue(bytes, h);
+          if (i < 0) return -1;
+        }
+        return i;
+      case 6:
+        h = readCborHead(bytes, i);
+        if (!h) return -1;
+        return skipCborValue(bytes, h);
+      case 7: return i;
+      default: return -1;
+    }
+  }
+
+  function parseAttestation(bytes) {
+    try {
+      var head = readCborHead(bytes, 0);
+      if (!head || head.major !== 5) return null;
+      var i = head.next;
+      var fmt = null;
+      var authDataOffset = -1;
+      var k;
+      var key;
+      for (var n = 0; n < head.len; n++) {
+        var kh = readCborHead(bytes, i);
+        if (!kh || kh.major !== 3) return null;
+        key = '';
+        for (k = 0; k < kh.len; k++) key += String.fromCharCode(bytes[kh.next + k]);
+        i = kh.next + kh.len;
+        var vh = readCborHead(bytes, i);
+        if (!vh) return null;
+        if (key === 'fmt' && vh.major === 3) {
+          fmt = '';
+          for (k = 0; k < vh.len; k++) fmt += String.fromCharCode(bytes[vh.next + k]);
+          i = vh.next + vh.len;
+        } else if (key === 'authData' && vh.major === 2) {
+          authDataOffset = vh.next;
+          i = vh.next + vh.len;
+        } else {
+          i = skipCborValue(bytes, vh);
+          if (i < 0) return null;
+        }
+      }
+      if (authDataOffset < 0) return null;
+      return { fmt: fmt, authDataOffset: authDataOffset };
+    } catch (e) { return null; }
+  }
+
+  function stripAaguid(credential) {
+    try {
+      if (!credential || !credential.response) return;
+      var raw = credential.response.attestationObject;
+      if (!raw || !raw.byteLength) return;
+      var bytes = new Uint8Array(raw.slice(0));
+      var info = parseAttestation(bytes);
+      if (!info || info.fmt !== 'none') return;
+      var offset = info.authDataOffset + 37;   // rpIdHash (32) + flags (1) + counter (4)
+      if (offset + 16 > bytes.length) return;
+      for (var i = 0; i < 16; i++) bytes[offset + i] = 0;
+      try {
+        Object.defineProperty(credential.response, 'attestationObject', {
+          configurable: true,
+          enumerable: true,
+          writable: false,
+          value: bytes.buffer
+        });
+      } catch (e) { /* ignore */ }
+    } catch (e) { /* ignore */ }
+  }
+
+  function installAuthenticator() {
+    if (!window.PublicKeyCredential) return;
+
+    try {
+      var origStatic = PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable;
+      if (typeof origStatic === 'function') {
+        Object.defineProperty(PublicKeyCredential, 'isUserVerifyingPlatformAuthenticatorAvailable', {
+          configurable: true,
+          enumerable: true,
+          writable: true,
+          value: function () {
+            var p = P();
+            if (p && p.flags.hideAuthenticator) return Promise.resolve(false);
+            return origStatic.apply(this, arguments);
+          }
+        });
+      }
+    } catch (e) { /* ignore */ }
+
+    try {
+      var creds = navigator.credentials;
+      if (!creds || typeof creds.get !== 'function') return;
+      var origGet = creds.get;
+      Object.defineProperty(creds, 'get', {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: function () {
+          var self = this;
+          var args = arguments;
+          return origGet.apply(self, args).then(function (result) {
+            var p = P();
+            if (p && p.flags.hideAuthenticator) stripAaguid(result);
+            return result;
+          });
+        }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /* ------------------------------------------------------------------ *
    * Boot
    * ------------------------------------------------------------------ */
   function boot() {
@@ -1128,6 +1601,12 @@
     installFonts();
     installSpeech();
     installTiming();
+    installPairedDevices();
+    installAppearance();
+    installPosture();
+    installMotion();
+    installPermissions();
+    installAuthenticator();
 
     var api = {
       setConfig: setConfig,

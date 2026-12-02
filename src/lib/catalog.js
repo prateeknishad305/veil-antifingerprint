@@ -178,5 +178,13 @@ export function deviceToProfile(device, base) {
   synced.name = device.brand ? `${device.brand} ${device.name}` : device.name;
   synced.deviceId = device.id;
   synced.deviceKind = device.kind;
+  // The form factor and the posture have to match the device class.
+  synced.uaData.formFactors = isTablet ? ['Tablet'] : (isPhone ? ['Mobile'] : ['Desktop']);
+  synced.posture = {
+    ...synced.posture,
+    type: 'continuous',
+    orientation: isPhone ? 'portrait-primary' : 'landscape-primary',
+    angle: 0
+  };
   return synced;
 }

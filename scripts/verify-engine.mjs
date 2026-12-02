@@ -35,10 +35,27 @@ const profile = syncProfile(emptyProfile({
   webRTC: { enabled: true, publicIp: '198.51.100.7', blockLocal: true }
 }));
 
+const androidProfile = syncProfile(emptyProfile({
+  id: 'verify-android', name: 'Verify Android',
+  browser: 'chrome', os: 'android', model: 'Pixel 9', mobile: true,
+  screen: { width: 412, height: 915, availWidth: 412, availHeight: 915, devicePixelRatio: 2.625 },
+  window: { outerWidth: 412, outerHeight: 915 },
+  hardwareConcurrency: 8, deviceMemory: 8,
+  language: 'en-US', languages: ['en-US', 'en'],
+  timezone: 'America/Los_Angeles'
+}));
+
 const browser = await chromium.launch();
 const page = await browser.newPage();
 
-await page.goto('about:blank');
+// A secure origin, so the hardware APIs (USB / HID / Bluetooth /
+// Serial) are actually exposed and can be checked.
+await page.route('https://veil.test/**', (route) => route.fulfill({
+  status: 200,
+  contentType: 'text/html',
+  body: '<!doctype html><html><head><title>veil</title></head><body></body></html>'
+}));
+await page.goto('https://veil.test/');
 
 const before = await page.evaluate(() => ({
   ua: navigator.userAgent,
@@ -122,9 +139,85 @@ const after = await page.evaluate(async () => {
     geo,
     rtc,
     fontProbe: document.fonts.check('12px "Arial"'),
-    fontProbeFake: document.fonts.check('12px "TotallyFakeFont"')
+    fontProbeFake: document.fonts.check('12px "TotallyFakeFont"'),
+    appearance: {
+      dark: window.matchMedia('(prefers-color-scheme: dark)').matches,
+      light: window.matchMedia('(prefers-color-scheme: light)').matches,
+      noPref: window.matchMedia('(prefers-color-scheme: no-preference)').matches,
+      reduceMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      featureOnly: window.matchMedia('(prefers-reduced-motion)').matches,
+      width: window.matchMedia('(min-width: 100px)').matches,
+      compound: window.matchMedia('(prefers-color-scheme: dark) and (min-width: 100px)').matches,
+      media: window.matchMedia('(prefers-color-scheme: dark)').media
+    },
+    permissions: await (async () => {
+      const out = {};
+      for (const n of ['camera', 'microphone', 'notifications', 'geolocation', 'midi']) {
+        try { out[n] = (await navigator.permissions.query({ name: n })).state; }
+        catch (e) { out[n] = 'ERR'; }
+      }
+      return out;
+    })(),
+    posture: {
+      present: 'devicePosture' in navigator,
+      type: navigator.devicePosture ? navigator.devicePosture.type : null
+    },
+    orientation: {
+      type: screen.orientation ? screen.orientation.type : null,
+      angle: screen.orientation ? screen.orientation.angle : null
+    },
+    mediaDevices: await (async () => {
+      try {
+        const list = await navigator.mediaDevices.enumerateDevices();
+        return list.map(d => ({
+          kind: d.kind, label: d.label,
+          idLen: (d.deviceId || '').length, groupLen: (d.groupId || '').length
+        }));
+      } catch (e) { return [{ kind: 'ERR' }]; }
+    })(),
+    paired: await (async () => {
+      const out = {};
+      const probe = async (name, fn) => {
+        try {
+          const r = await fn();
+          if (r === undefined || r === null) { out[name] = 'absent'; return; }
+          out[name] = Array.isArray(r) ? r.length : 'n/a';
+        } catch (e) { out[name] = 'rejected'; }
+      };
+      await probe('usb', () => (navigator.usb ? navigator.usb.getDevices() : undefined));
+      await probe('hid', () => (navigator.hid ? navigator.hid.getDevices() : undefined));
+      await probe('bluetooth', () => (navigator.bluetooth ? navigator.bluetooth.getDevices() : undefined));
+      await probe('serial', () => (navigator.serial ? navigator.serial.getPorts() : undefined));
+      out.usbWrapped = !!(navigator.usb && String(navigator.usb.getDevices).includes('Promise.resolve'));
+      out.usbRequestRejected = await (async () => {
+        if (!navigator.usb || !navigator.usb.requestDevice) return 'absent';
+        try { await navigator.usb.requestDevice({ filters: [] }); return 'resolved'; }
+        catch (e) { return 'rejected'; }
+      })();
+      return out;
+    })(),
+    authenticator: await (async () => {
+      try {
+        if (!window.PublicKeyCredential) return 'absent';
+        return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+      } catch (e) { return 'ERR ' + e.message; }
+    })()
   };
 });
+
+// The same engine, now claiming a phone: the posture API has to appear
+// and the orientation has to follow the device class.
+await page.evaluate((cfg) => {
+  window[Symbol.for('veil.engine')].setConfig(JSON.stringify(cfg));
+}, { enabled: true, profile: androidProfile, generation: 2 });
+
+const mobile = await page.evaluate(() => ({
+  posturePresent: 'devicePosture' in navigator,
+  postureType: navigator.devicePosture ? navigator.devicePosture.type : null,
+  orientationType: screen.orientation ? screen.orientation.type : null,
+  orientationAngle: screen.orientation ? screen.orientation.angle : null,
+  ua: navigator.userAgent
+}));
 
 await browser.close();
 
@@ -166,6 +259,20 @@ check('webgl renderer spoofed', after.webgl !== before.webgl && after.webgl.incl
 check('geolocation spoofed', after.geo.lat === 52.52 && after.geo.lon === 13.405, JSON.stringify(after.geo));
 check('fonts allow-list', after.fontProbe === true && after.fontProbeFake === false, `arial=${after.fontProbe} fake=${after.fontProbeFake}`);
 check('webrtc candidates rewritten', after.rtc.length === 0 || after.rtc.every(c => !/192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\./.test(c)), after.rtc.slice(0, 2).join(' | ') || 'no candidates');
+
+check('appearance spoofed (light scheme)', after.appearance.light === true && after.appearance.dark === false && after.appearance.noPref === false, JSON.stringify(after.appearance));
+check('appearance leaves other queries alone', after.appearance.width === true && after.appearance.compound === false, JSON.stringify(after.appearance));
+check('reduced-motion constant', after.appearance.reduceMotion === false && after.appearance.featureOnly === false, JSON.stringify(after.appearance));
+check('permission state clean', after.permissions.camera === 'prompt' && after.permissions.microphone === 'prompt' && after.permissions.notifications === 'prompt', JSON.stringify(after.permissions));
+check('geolocation permission consistent', after.permissions.geolocation === 'granted', String(after.permissions.geolocation));
+check('desktop profile stays flat', after.posture.type === 'continuous', 'present=' + after.posture.present + ' type=' + after.posture.type);
+check('orientation follows profile', after.orientation.type === 'landscape-primary' && after.orientation.angle === 0, JSON.stringify(after.orientation));
+check('media devices neutralised', after.mediaDevices.length === 2 && after.mediaDevices.every(d => d.label === '' && d.idLen === 32 && d.groupLen === 32), JSON.stringify(after.mediaDevices));
+check('paired device lists empty', Object.entries(after.paired).filter(([k]) => ['usb', 'hid', 'bluetooth', 'serial'].includes(k)).every(([, v]) => v === 0 || v === 'absent'), JSON.stringify(after.paired));
+check('paired device methods patched', after.paired.usbWrapped === true && after.paired.usbRequestRejected === 'rejected', JSON.stringify(after.paired));
+check('platform authenticator hidden', after.authenticator === false, String(after.authenticator));
+check('phone profile exposes devicePosture', mobile.posturePresent === true && mobile.postureType === 'continuous', JSON.stringify(mobile));
+check('phone profile is portrait', mobile.orientationType === 'portrait-primary' && mobile.orientationAngle === 0, JSON.stringify(mobile));
 
 let failed = 0;
 for (const c of checks) {

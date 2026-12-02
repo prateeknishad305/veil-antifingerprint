@@ -37,7 +37,7 @@ export const DEFAULT_FLAGS = {
   spoofHardware: true,    // cores / memory / touch points
   spoofConnection: false, // NetworkInformation (rtt, downlink)
   spoofBattery: false,    // navigator.getBattery
-  spoofDevices: false,    // mediaDevices.enumerateDevices
+  spoofDevices: true,     // mediaDevices.enumerateDevices
   spoofSpeech: false,     // speechSynthesis voices
   spoofStorage: false,    // StorageManager.estimate quota
   spoofTiming: false,     // performance.now() jitter (may break timing-sensitive sites)
@@ -45,7 +45,34 @@ export const DEFAULT_FLAGS = {
   hidePlugins: false,     // replace navigator.plugins with a synthetic list
   hideAutomation: true,   // report navigator.webdriver as false
   blockWebRTC: false,     // remove RTCPeerConnection entirely (hardest leak fix)
-  normalizeTiming: true   // quantise performance.now()/Date.now() precision
+  normalizeTiming: true,  // quantise performance.now()/Date.now() precision
+  spoofPairedDevices: true,  // USB / HID / Bluetooth / Serial paired-device lists
+  spoofAppearance: true,     // matchMedia prefers-* (colour scheme, motion, contrast)
+  spoofPosture: true,        // navigator.devicePosture + screen.orientation
+  spoofMotion: true,         // deviceorientation / devicemotion sensor readings
+  spoofPermissionState: true,// permissions.query -> clean 'prompt' state
+  hideAuthenticator: true    // hide the platform authenticator and its AAGUID
+};
+
+/**
+ * Appearance preferences are constant on purpose: a varying colour scheme or
+ * reduced-motion setting is free entropy for a fingerprinting script, and the
+ * values have to agree with the Sec-CH-Prefers-* request headers.
+ */
+export const DEFAULT_APPEARANCE = {
+  'prefers-color-scheme': 'light',
+  'prefers-reduced-motion': 'no-preference',
+  'prefers-contrast': 'no-preference',
+  'prefers-reduced-data': 'no-preference',
+  'forced-colors': 'none',
+  'inverted-colors': 'none'
+};
+
+export const DEFAULT_POSTURE = { type: 'continuous', orientation: '', angle: 0 };
+
+export const DEFAULT_MOTION = {
+  orientation: { alpha: 0, beta: 0, gamma: 0, absolute: true },
+  acceleration: { x: 0, y: 0, z: 9.81 }
 };
 
 const PLATFORM = {
@@ -318,6 +345,9 @@ export function emptyProfile(overrides = {}) {
     battery: { enabled: false, level: 0.92, charging: false },
     connection: { enabled: false, rtt: 75, downlink: 10, effectiveType: '4g', type: 'wifi', saveData: false },
     devices: { enabled: false, list: [] },
+    appearance: { ...DEFAULT_APPEARANCE },
+    posture: { ...DEFAULT_POSTURE },
+    motion: { ...DEFAULT_MOTION },
     speech: { enabled: false, voices: WINDOWS_VOICES.slice() },
     storage: { enabled: false, quota: 29991273664, usage: 131047424 },
     seed: 20240617,
@@ -391,6 +421,21 @@ export function syncProfile(profile) {
 
   p.flags = { ...DEFAULT_FLAGS, ...(p.flags || {}) };
 
+  // Appearance and posture have to follow the claimed device class.
+  p.appearance = { ...DEFAULT_APPEARANCE, ...(p.appearance || {}) };
+  p.posture = { ...DEFAULT_POSTURE, ...(p.posture || {}) };
+  if (!p.posture.orientation) p.posture.orientation = p.mobile ? 'portrait-primary' : 'landscape-primary';
+  if (typeof p.posture.angle !== 'number') p.posture.angle = 0;
+  p.motion = { ...DEFAULT_MOTION, ...(p.motion || {}) };
+
+  // The form-factor hint has to agree with the user agent.
+  p.uaData.formFactors = p.deviceKind === 'tablet' ? ['Tablet'] : (p.mobile ? ['Mobile'] : ['Desktop']);
+
+  // Camera and microphone: empty labels, stable ids, no real hardware.
+  if (!p.devices || !p.devices.list || !p.devices.list.length) {
+    p.devices = { enabled: true, list: mediaDeviceList(p) };
+  }
+
   // Canvas and audio hashes correlate with the claimed hardware on real
   // devices (each GPU family renders slightly differently). Deriving the
   // seeds from the profile keeps that correlation after spoofing.
@@ -407,6 +452,33 @@ export function hashString(str) {
     h = Math.imul(h, 0x01000193);
   }
   return h >>> 0;
+}
+
+/**
+ * A stable, profile-scoped list of media devices.
+ *
+ * Chrome hands out the camera and the microphone with empty labels until the
+ * page is granted access, but with an opaque id that identifies the browser
+ * profile. We return the same shape with ids derived from the profile, so the
+ * real camera never shows up and the ids stay the same across visits.
+ */
+export function mediaDeviceList(p) {
+  const seed = (p && p.seed) || 1;
+  return [
+    { deviceId: hexId(seed, 'audioinput'), kind: 'audioinput', label: '', groupId: hexId(seed, 'audio-group') },
+    { deviceId: hexId(seed, 'videoinput'), kind: 'videoinput', label: '', groupId: hexId(seed, 'video-group') }
+  ];
+}
+
+/** 32 hex characters, like the salted ids Chrome hands out. */
+export function hexId(seed, salt) {
+  let h = hashString(String(seed) + '|' + String(salt));
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    h = (Math.imul(h ^ (h >>> 15), 0x2545f491) + 0x9e3779b9) >>> 0;
+    out += ('00000000' + h.toString(16)).slice(-8);
+  }
+  return out;
 }
 
 function preset(spec) {

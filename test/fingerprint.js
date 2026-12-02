@@ -76,7 +76,12 @@
       connection: n.connection ? (n.connection.effectiveType + ' rtt=' + n.connection.rtt) : 'n/a',
       battery: 'n/a',
       storageQuota: 'n/a',
-      speechVoices: 'n/a'
+      speechVoices: 'n/a',
+      appearance: 'scheme=' + (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') +
+        ' reduceMotion=' + window.matchMedia('(prefers-reduced-motion: reduce)').matches +
+        ' forcedColors=' + window.matchMedia('(forced-colors: active)').matches,
+      posture: ('devicePosture' in navigator ? navigator.devicePosture.type : 'absent') +
+        ' | orientation=' + (screen.orientation ? screen.orientation.type + '/' + screen.orientation.angle : 'n/a')
     };
   }
 
@@ -94,6 +99,28 @@
       const v = speechSynthesis.getVoices();
       out.speechVoices = v.length ? v.map((x) => x.name).join(', ') : 'none';
     } catch (e) { /* ignore */ }
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      out.mediaDevices = list.length
+        ? list.map((d) => d.kind + (d.label ? '="' + d.label + '"' : ' (no label)')).join(', ')
+        : 'none';
+    } catch (e) { out.mediaDevices = 'error'; }
+    try {
+      const perms = [];
+      for (const name of ['camera', 'microphone', 'notifications']) {
+        try { perms.push(name + '=' + (await navigator.permissions.query({ name })).state); }
+        catch (e) { perms.push(name + '=n/a'); }
+      }
+      out.permissionStates = perms.join(', ');
+    } catch (e) { out.permissionStates = 'n/a'; }
+    try {
+      const paired = [];
+      if (navigator.usb) paired.push('usb=' + (await navigator.usb.getDevices()).length);
+      if (navigator.hid) paired.push('hid=' + (await navigator.hid.getDevices()).length);
+      if (navigator.bluetooth) paired.push('bt=' + (await navigator.bluetooth.getDevices()).length);
+      if (navigator.serial) paired.push('serial=' + (await navigator.serial.getPorts()).length);
+      out.pairedDevices = paired.length ? paired.join(', ') : 'none exposed';
+    } catch (e) { out.pairedDevices = 'error'; }
     return out;
   }
 
