@@ -32,7 +32,11 @@ const server = createServer((req, res) => {
     res.end(body);
     return;
   }
-  res.writeHead(200, { 'Content-Type': 'text/html' });
+  res.writeHead(200, {
+    'Content-Type': 'text/html',
+    // a site advertising HTTP/3: the extension has to strip this
+    'Alt-Svc': 'h3=":443"; ma=3600'
+  });
   res.end('<!doctype html><title>veil test</title><body>hello</body>');
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -99,7 +103,6 @@ const jsView = await page.evaluate(async () => ({
   tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
   offset: new Date().getTimezoneOffset(),
   cores: navigator.hardwareConcurrency,
-  engine: window[Symbol.for('veil.engine')] ? window[Symbol.for('veil.engine')].getState() : null,
   appearance: {
     light: window.matchMedia('(prefers-color-scheme: light)').matches,
     dark: window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -109,6 +112,18 @@ const jsView = await page.evaluate(async () => ({
   posture: 'devicePosture' in navigator ? navigator.devicePosture.type : 'absent',
   usbDevices: await (navigator.usb ? navigator.usb.getDevices() : Promise.resolve([])).then((l) => l.length).catch(() => -1)
 }));
+
+/* --- what the worker knows: engine ack, audit trail, exposure report --- */
+const workerState = await worker.evaluate(async () => {
+  const items = await chrome.storage.local.get(['veilStatus', 'veilAudit']);
+  return { status: items.veilStatus || null, audit: items.veilAudit || [] };
+});
+
+// The Alt-Svc header must not reach the page.
+const altSvc = await page.evaluate(async () => {
+  const r = await fetch('/');
+  return r.headers.get('alt-svc');
+});
 
 /* --- the wire view: fetch from inside the page so DNR rewrites the request --- */
 const seen = await page.evaluate(async () => {
@@ -248,7 +263,11 @@ const presetUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 
 check('extension loaded (service worker)', !!extensionId, extensionId);
 check('no runtime errors', errors.length === 0, errors.join(' | '));
-check('engine applied in page', !!(jsView.engine && jsView.engine.enabled), JSON.stringify(jsView.engine));
+check('engine reported in from the page', !!(workerState.status && workerState.status.appliedTabs > 0), JSON.stringify(workerState.status && workerState.status.appliedTabs));
+check('Alt-Svc stripped (no HTTP/3 upgrade)', altSvc === null, String(altSvc));
+check('audit trail records activity', workerState.audit.length > 0, JSON.stringify(workerState.audit.slice(-2)));
+check('exposure report: engine matches the real one', !!(workerState.status && workerState.status.exposure && workerState.status.exposure.engineMismatch === false), JSON.stringify(workerState.status && workerState.status.exposure));
+check('exposure report names the IP leak', !!(workerState.status && workerState.status.exposure.notes.some((n) => /real IP/i.test(n))), JSON.stringify(workerState.status && workerState.status.exposure.notes));
 check('navigator.userAgent spoofed', jsView.ua === presetUA, jsView.ua);
 check('navigator.platform spoofed', jsView.platform === 'Win32', jsView.platform);
 check('navigator.vendor spoofed', jsView.vendor === 'Google Inc.', jsView.vendor);

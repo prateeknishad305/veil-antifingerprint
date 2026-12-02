@@ -81,15 +81,27 @@ const before = await page.evaluate(() => ({
       return d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
     } catch (e) { return 'n/a'; }
   })(),
-  fontProbe: document.fonts.check('12px "Arial"')
+  fontProbe: document.fonts.check('12px "Arial"'),
+  usbNativeRef: (() => {
+    // keep the original function so the test can prove it was replaced
+    if (navigator.usb) window.__nativeRefUsb = navigator.usb.getDevices;
+    return !!navigator.usb;
+  })()
 }));
+
+// The engine negotiates a random channel with the bridge; the harness
+// plays the bridge's part.
+const CHANNEL = 'veiltestchannel0123456789ab';
+await page.evaluate((ch) => {
+  document.documentElement.setAttribute('data-vc', ch);
+}, CHANNEL);
 
 await page.addScriptTag({ content: engineSrc });
 await page.evaluate((cfg) => {
-  window[Symbol.for('veil.engine')].setConfig(JSON.stringify(cfg));
-}, { enabled: true, profile, generation: 1 });
+  window['v' + cfg.channel].setConfig(JSON.stringify(cfg.config));
+}, { channel: CHANNEL, config: { enabled: true, profile, generation: 1 } });
 
-const after = await page.evaluate(async () => {
+const after = await page.evaluate(async (ch) => {
   const c = document.createElement('canvas'); c.width = 200; c.height = 50;
   const x = c.getContext('2d'); x.fillStyle = '#f60'; x.fillRect(10, 10, 60, 30);
   x.fillStyle = '#069'; x.font = '14px Arial'; x.fillText('abc', 20, 40);
@@ -188,7 +200,7 @@ const after = await page.evaluate(async () => {
       await probe('hid', () => (navigator.hid ? navigator.hid.getDevices() : undefined));
       await probe('bluetooth', () => (navigator.bluetooth ? navigator.bluetooth.getDevices() : undefined));
       await probe('serial', () => (navigator.serial ? navigator.serial.getPorts() : undefined));
-      out.usbWrapped = !!(navigator.usb && String(navigator.usb.getDevices).includes('Promise.resolve'));
+      out.usbWrapped = !!(navigator.usb && String(navigator.usb.getDevices).includes('[native code]'));
       out.usbRequestRejected = await (async () => {
         if (!navigator.usb || !navigator.usb.requestDevice) return 'absent';
         try { await navigator.usb.requestDevice({ filters: [] }); return 'resolved'; }
@@ -201,15 +213,27 @@ const after = await page.evaluate(async () => {
         if (!window.PublicKeyCredential) return 'absent';
         return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
       } catch (e) { return 'ERR ' + e.message; }
-    })()
+    })(),
+    stealth: {
+      uaGetter: Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.toString(),
+      uaGetterName: Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.name,
+      fnToString: Function.prototype.toString.call(Function.prototype.toString),
+      handleInNames: Object.getOwnPropertyNames(window).includes('v' + ch),
+      handleInOwnKeys: Reflect.ownKeys(window).includes('v' + ch),
+      veilGlobals: Object.getOwnPropertyNames(window).filter((n) => /veil/i.test(n)),
+      channel: window['v' + ch] ? window['v' + ch].channel() : null,
+      usbPatched: navigator.usb && window.__nativeRefUsb
+        ? window.__nativeRefUsb !== navigator.usb.getDevices
+        : null
+    }
   };
-});
+}, CHANNEL);
 
 // The same engine, now claiming a phone: the posture API has to appear
 // and the orientation has to follow the device class.
 await page.evaluate((cfg) => {
-  window[Symbol.for('veil.engine')].setConfig(JSON.stringify(cfg));
-}, { enabled: true, profile: androidProfile, generation: 2 });
+  window['v' + cfg.channel].setConfig(JSON.stringify(cfg.config));
+}, { channel: CHANNEL, config: { enabled: true, profile: androidProfile, generation: 2 } });
 
 const mobile = await page.evaluate(() => ({
   posturePresent: 'devicePosture' in navigator,
@@ -269,10 +293,16 @@ check('desktop profile stays flat', after.posture.type === 'continuous', 'presen
 check('orientation follows profile', after.orientation.type === 'landscape-primary' && after.orientation.angle === 0, JSON.stringify(after.orientation));
 check('media devices neutralised', after.mediaDevices.length === 2 && after.mediaDevices.every(d => d.label === '' && d.idLen === 32 && d.groupLen === 32), JSON.stringify(after.mediaDevices));
 check('paired device lists empty', Object.entries(after.paired).filter(([k]) => ['usb', 'hid', 'bluetooth', 'serial'].includes(k)).every(([, v]) => v === 0 || v === 'absent'), JSON.stringify(after.paired));
-check('paired device methods patched', after.paired.usbWrapped === true && after.paired.usbRequestRejected === 'rejected', JSON.stringify(after.paired));
+check('paired device methods patched', after.stealth.usbPatched === true && after.paired.usbRequestRejected === 'rejected', JSON.stringify(after.stealth));
 check('platform authenticator hidden', after.authenticator === false, String(after.authenticator));
 check('phone profile exposes devicePosture', mobile.posturePresent === true && mobile.postureType === 'continuous', JSON.stringify(mobile));
 check('phone profile is portrait', mobile.orientationType === 'portrait-primary' && mobile.orientationAngle === 0, JSON.stringify(mobile));
+check('patched getter looks native', after.stealth.uaGetter === 'function get userAgent() { [native code] }', after.stealth.uaGetter);
+check('getter is named like a native one', after.stealth.uaGetterName === 'get userAgent', after.stealth.uaGetterName);
+check('Function.prototype.toString looks native', after.stealth.fnToString === 'function toString() { [native code] }', after.stealth.fnToString);
+check('engine handle hidden from enumeration', after.stealth.handleInNames === false && after.stealth.handleInOwnKeys === false, JSON.stringify(after.stealth));
+check('no "veil" globals on the page', after.stealth.veilGlobals.length === 0, after.stealth.veilGlobals.join(', '));
+check('configuration channel is the random one', after.stealth.channel === CHANNEL, String(after.stealth.channel));
 
 let failed = 0;
 for (const c of checks) {

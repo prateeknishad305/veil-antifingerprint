@@ -61,7 +61,17 @@ await opts.goto('chrome-extension://' + id + '/src/options/options.html');
 await opts.waitForTimeout(2000);
 const ui = await opts.evaluate(() => {
   const boxes = Array.from(document.querySelectorAll('input[data-flag]'));
-  return { total: boxes.length, names: boxes.map((b) => b.dataset.flag) };
+  const items = Array.from(document.querySelectorAll('#postureList li')).map((x) => x.textContent);
+  const summary = document.getElementById('postureSummary');
+  const auditRows = Array.from(document.querySelectorAll('#auditList .auditrow')).map((x) => x.textContent);
+  const banner = document.getElementById('managedBanner');
+  return {
+    total: boxes.length,
+    names: boxes.map((b) => b.dataset.flag),
+    posture: { count: items.length, first: items[0] || '', all: items.join(' | '), summary: summary ? summary.textContent : '' },
+    audit: { count: auditRows.length, first: auditRows[0] || '' },
+    managedBanner: banner ? banner.style.display : 'missing'
+  };
 });
 
 /* --- the fingerprint report page --- */
@@ -104,6 +114,10 @@ check('camera list neutralised',
   report.mediaDevicesReal + ' -> ' + report.mediaDevicesSpoofed);
 check('posture reported', report.posture !== '(missing)', report.posture);
 check('permission states reported', /prompt/.test(report.permissions), report.permissions);
+check('security posture rendered', ui.posture.count >= 2, JSON.stringify(ui.posture));
+check('posture names the IP exposure', /real IP/i.test(ui.posture.all), ui.posture.all);
+check('audit log rendered', ui.audit.count >= 1, JSON.stringify(ui.audit));
+check('no policy banner when unmanaged', ui.managedBanner === 'none' || ui.managedBanner === '', ui.managedBanner);
 
 let failed = 0;
 for (const c of checks) {

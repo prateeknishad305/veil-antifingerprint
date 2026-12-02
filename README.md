@@ -6,6 +6,12 @@ timezone, a different location, and — if you point it at a proxy — a differe
 IP address. Everything is configured locally; nothing is uploaded anywhere and
 the extension has no servers, accounts or telemetry.
 
+It works in two layers. The **spoofing layer** makes the browser look like a
+different device. The **posture layer** makes sure the extension itself is not
+the thing that gives you away: masked native code, a per-page random channel,
+no well-known globals, least-privilege permissions, a local audit trail and an
+honest report of what a network scanner can still see.
+
 > **Use it on machines you own or are authorised to test.** Spoofing device
 > identity is legitimate for privacy, QA and security research. Using it to
 > evade a ban, to defraud a service, or to harvest other people is not, and
@@ -19,16 +25,19 @@ Prebuilt, ready-to-load bundles are committed in this repository:
 
 | File | Size | SHA-256 (first 16) |
 |---|---|---|
+| [`release/veil-chrome-1.1.0.zip`](release/veil-chrome-1.1.0.zip) | 637 KB | `3f463d8501026ef1` |
+| [`release/veil-firefox-1.1.0.zip`](release/veil-firefox-1.1.0.zip) | 637 KB | `10ae0e49ad5759f8` |
 | [`release/veil-chrome-1.0.0.zip`](release/veil-chrome-1.0.0.zip) | 622 KB | `76a62cd39c8549ff` |
 | [`release/veil-firefox-1.0.0.zip`](release/veil-firefox-1.0.0.zip) | 622 KB | `91a6983bca8832a5` |
 
 Full checksums are in [`release/SHA256SUMS`](release/SHA256SUMS) — verify with
-`sha256sum -c release/SHA256SUMS` after downloading.
+`sha256sum -c release/SHA256SUMS` after downloading. A per-file manifest of
+both bundles is in [`release/MANIFEST.json`](release/MANIFEST.json).
 
-> The bundles committed here are **1.0.0**. The source tree is **1.1.0** — it
-> adds the device-identity layer (section 9) — so rebuild it with
-> `./scripts/build.sh` or take the 1.1.0 bundle from the release page. The
-> committed 1.0.0 zip predates that layer.
+> **1.1.0 is the current release**: the device-identity layer (section 9) plus
+> the enterprise posture layer — stealth, managed policy, audit trail, and an
+> honest report of what a network scanner can still see. The 1.0.0 bundles are
+> kept for reference.
 
 The Chrome bundle can be loaded unpacked (extract, then *Load unpacked* /
 *Load temporary add-on*) or uploaded to the Chrome Web Store as-is.
@@ -107,6 +116,10 @@ Screen metrics that are not in the source data are derived per device class
 | Security key / platform authenticator (WebAuthn) | hidden, AAGUID blanked in unsigned attestation | JS |
 | Ads `Topic` header, `DNT`, `Sec-GPC` | stripped from every request | HTTP |
 | `Sec-CH-UA-Form-Factors`, `Sec-CH-Prefers-*` | rewritten from the profile | HTTP |
+| `Alt-Svc` (HTTP/3 advertisement) | stripped, so the browser never upgrades to QUIC | HTTP |
+| Every patched function's source code | masked as `[native code]` | JS |
+| The extension's own handle and event names | random per page load, hidden from enumeration | JS |
+| Profile changes, proxy changes, refusals | written to a local audit trail | Local |
 | `window.chrome`, `navigator.webdriver` | removed / hidden | JS |
 | **IP address** | routed through the proxy you configure | Network |
 | Per-site profiles | right-click menu / popup | – |
@@ -115,6 +128,56 @@ The user agent, the UA client hints, the platform, the screen, the fonts and the
 GPU all derive from **one** profile, so the HTTP header and the JavaScript
 value can never contradict each other — the mistake that gives most
 "anti-detect" browsers away.
+
+---
+
+## Enterprise posture
+
+Anti-fingerprinting is only as good as the extension's own hygiene. A site
+that can tell you are running *an* extension can flag you just as easily as
+one that reads your real device.
+
+**Stealth.** Every function Veil installs is masked so it stringifies exactly
+like a native one — `Object.getOwnPropertyDescriptor(Navigator.prototype,
+'userAgent').get.toString()` returns `function get userAgent() { [native
+code] }`, and `Function.prototype.toString` does the same for itself. The
+handle the engine exposes on `window` uses a key that is random per page
+load and is filtered out of `Object.getOwnPropertyNames`, `Reflect.ownKeys`
+and `Object.getOwnPropertyDescriptors`. The configuration travels over a
+random channel name that the isolated-world bridge hands over in a DOM
+attribute the engine deletes again before any page script runs. There is no
+`Symbol.for('veil.engine')`, no `veil:config` event and no `data-veil`
+attribute left in the page.
+
+**Least privilege.** The manifest asks for five permissions, no host beyond
+`<all_urls>`, and a strict content security policy. The worker never
+injects code into a page: the profile is handed over by the page's own
+bridge, so a switched profile cannot leave a script behind.
+
+**Managed policy.** An administrator can pin the profile through the managed
+storage area (Chrome enterprise policy, Firefox `policies.json`):
+
+```json
+{
+  "veilManaged": {
+    "enabled": true,
+    "lockdown": true,
+    "profile": { "browser": "chrome", "os": "windows", "model": "Pixel 9" }
+  }
+}
+```
+
+With `lockdown`, profile changes and the on/off switch are refused and the
+refusal is written to the audit trail.
+
+**Audit trail.** Every profile change, proxy change, policy refusal and
+status snapshot is recorded in extension storage — never uploaded — and can
+be exported as JSON or CSV from the options page.
+
+**Security posture panel.** The options page names, in order, what is still
+visible: whether the claimed browser engine matches the one really running,
+whether a proxy is configured, how DNS is resolved, and what a network
+scanner cannot be fooled about.
 
 ---
 
@@ -181,6 +244,28 @@ defaults do that, and the catalogue is mostly useful for changing the *device
 model* within a browser family rather than pretending to be another browser
 engine. If you need a different TLS fingerprint, that is a browser-level
 project (a hardened browser build), not an extension.
+
+Veil now *detects* the contradiction for you: the options page compares the
+engine your profile claims with the engine that is really running and offers
+a one-click **"claim the browser I actually run"** fix. The rule is simple —
+claiming an Android phone while running Chrome is fine (same engine),
+claiming Safari while running Chrome is not.
+
+### 5b. What an advanced network scanner sees
+
+| What is looked at | Veil's answer |
+|---|---|
+| Source IP | hidden by the proxy you configure |
+| DNS | resolved by the proxy (SOCKS5 remote DNS) |
+| TLS ClientHello (JA3/JA4) | **cannot be changed** — it belongs to the real engine; the posture panel names the mismatch |
+| ALPN and the protocol in use | one transport: the `Alt-Svc` header is stripped, so the browser never upgrades to HTTP/3 |
+| HTTP/2 frame fingerprint (SETTINGS, header order, priority) | **cannot be changed** from an extension |
+| TCP/IP stack (TTL, MSS, window size) | **cannot be changed** — it is the kernel's; use a VPN or Tor |
+| The site's own TLS certificate | not ours, never was |
+
+Anything on that list marked *cannot be changed* is a browser or network
+project, not an extension project. Everything else Veil either hides or
+states plainly.
 
 ### 6. TCP/IP stack fingerprint (TTL, window size, MTU) — **not solvable in an extension**
 
@@ -251,9 +336,10 @@ fingerprint of the real browser, and the fact that a real person is typing.
 ## Verify it
 
 ```bash
-node scripts/verify-engine.mjs      # -> 32/32   engine behaviour in Chromium
-node scripts/verify-extension.mjs   # -> 43/43   the real extension, JS + wire + proxy
-node scripts/verify-ui.mjs          # -> 8/8     options page + fingerprint report page
+node scripts/verify-engine.mjs      # -> 38/38   engine behaviour + stealth in Chromium
+node scripts/verify-extension.mjs   # -> 47/47   the real extension, JS + wire + proxy + policy
+node scripts/verify-ui.mjs          # -> 12/12   options page + fingerprint report page
+node scripts/release-manifest.mjs   # -> release/MANIFEST.json (sha256 per file)
 node scripts/echo-server.js 8787    # see the headers your browser really sends
 ```
 
@@ -281,11 +367,13 @@ src/lib/devices/         GENERATED device catalogue (55k real devices, 10 chunks
 src/lib/catalog.js        catalogue search + device -> profile
 src/content/spoof.js      MAIN-world engine (every override)
 src/content/bridge.js     isolated-world bridge
-src/background/sw.js      service worker: headers, proxy, privacy, delivery
-src/options/             settings page (device picker, proxy status, consistency)
+src/background/sw.js      service worker: headers, proxy, privacy, policy, audit
+src/content/bridge.js     isolated-world bridge (random channel)
+src/options/             settings page (device picker, proxy, posture, audit log)
 src/popup/               toolbar popup
 test/fingerprint.html    local fingerprint report (real vs spoofed)
 scripts/                 build, catalogue generator, icons, echo server, tests
+release/MANIFEST.json    sha256 of every file in both bundles
 docs/                    screenshots
 ```
 
