@@ -253,6 +253,7 @@ fingerprint of the real browser, and the fact that a real person is typing.
 ```bash
 node scripts/verify-engine.mjs      # -> 32/32   engine behaviour in Chromium
 node scripts/verify-extension.mjs   # -> 43/43   the real extension, JS + wire + proxy
+node scripts/verify-ui.mjs          # -> 8/8     options page + fingerprint report page
 node scripts/echo-server.js 8787    # see the headers your browser really sends
 ```
 
