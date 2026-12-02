@@ -21,6 +21,8 @@ copy_common() {
   cp -R "$ROOT/icons" "$target/icons"
   cp -R "$ROOT/test" "$target/test"
   cp "$ROOT/README.md" "$target/README.md"
+  # the bundled README cannot carry its own checksum
+  python3 "$ROOT/scripts/bundle-readme.py" "$target/README.md"
 }
 
 for browser in chrome firefox; do

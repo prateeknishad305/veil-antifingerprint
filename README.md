@@ -25,8 +25,8 @@ Prebuilt, ready-to-load bundles are committed in this repository:
 
 | File | Size | SHA-256 (first 16) |
 |---|---|---|
-| [`release/veil-chrome-1.1.0.zip`](release/veil-chrome-1.1.0.zip) | 637 KB | `3f463d8501026ef1` |
-| [`release/veil-firefox-1.1.0.zip`](release/veil-firefox-1.1.0.zip) | 637 KB | `10ae0e49ad5759f8` |
+| [`release/veil-chrome-1.1.0.zip`](release/veil-chrome-1.1.0.zip) | 637 KB | `345e654f30cfe7fb` |
+| [`release/veil-firefox-1.1.0.zip`](release/veil-firefox-1.1.0.zip) | 637 KB | `dd5a44789c534883` |
 | [`release/veil-chrome-1.0.0.zip`](release/veil-chrome-1.0.0.zip) | 622 KB | `76a62cd39c8549ff` |
 | [`release/veil-firefox-1.0.0.zip`](release/veil-firefox-1.0.0.zip) | 622 KB | `91a6983bca8832a5` |
 
