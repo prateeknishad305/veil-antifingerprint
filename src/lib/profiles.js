@@ -290,6 +290,23 @@ export function brandsFor(browser) {
   }
 }
 
+/**
+ * The rendering engine a browser family uses.
+ *
+ * The TLS/ALPN handshake belongs to the engine that is really running and
+ * no extension can rewrite it, so a profile may only claim a browser whose
+ * engine matches the one in use. This is what the network-level check
+ * compares against.
+ */
+export function engineFor(browser) {
+  switch (browser) {
+    case 'firefox': return 'gecko';
+    case 'safari': return 'webkit';
+    case 'chrome': case 'edge': case 'brave': case 'opera': return 'blink';
+    default: return 'blink';
+  }
+}
+
 export function serializeBrands(brands) {
   return brands.map((b) => `"${b.brand}";v="${b.version}"`).join(', ');
 }

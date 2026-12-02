@@ -182,3 +182,18 @@ code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-siz
 }
 .proxystate.on { border-color: #56d36455; color: #8ce99a; }
 .proxystate.err { border-color: var(--danger); color: #ffb4ae; }
+
+/* --- security posture + audit log --- */
+.posture { margin: 0 0 12px; padding-left: 18px; }
+.posture li { font-size: 12.5px; color: var(--muted); margin: 4px 0; }
+.posture li.ok { color: #8ce99a; }
+.posture li.warn { color: #ffb4ae; font-weight: 500; }
+.audit {
+  max-height: 260px; overflow-y: auto; margin-bottom: 12px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel2);
+}
+.auditrow {
+  padding: 7px 12px; border-bottom: 1px solid var(--line);
+  font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--muted);
+}
+.auditrow:last-child { border-bottom: 0; }

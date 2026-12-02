@@ -9,15 +9,202 @@
  * active profile. Every override is a lazy getter, so switching profiles
  * takes effect immediately without re-injecting the script.
  *
- * The profile is delivered by the service worker through either:
- *   window[Symbol.for('veil.engine')].setConfig(jsonString)   (preferred)
- *   document.dispatchEvent(new CustomEvent('veil:config', {detail: json}))
+ * The profile is delivered by the isolated-world bridge over a channel
+ * name that is random per page load. The bridge hands the name over in a
+ * DOM attribute that the engine removes again before any page script runs,
+ * so neither side of the conversation is guessable from the outside.
  */
 (function () {
   'use strict';
 
-  var KEY = Symbol.for('veil.engine');
-  if (window[KEY]) { window[KEY].ping(); return; }
+  /* ------------------------------------------------------------------ *
+   * Stealth
+   *
+   * A fingerprinting script can tell a patched browser from a real one
+   * without reading a single value: it looks at the *code* behind the
+   * API. A native accessor stringifies as "function get userAgent() {
+   * [native code] }" - ours used to show its own source. It can also find
+   * the extension's handle on the window, or listen for the well-known
+   * event name the configuration travels on.
+   *
+   * So every function we install is masked to look native, the handle is a
+   * per-load random key hidden from property enumeration, and the
+   * configuration channel is a random name handed over by the
+   * isolated-world bridge at document_start.
+   * ------------------------------------------------------------------ */
+
+  var CHANNEL_ATTR = 'data-vc';
+  var FALLBACK_CHANNEL = 'veil:config';
+  var CHANNEL = null;
+  var HANDLE_KEY = null;
+  var API = null;
+
+  var NATIVE_FNS = new Set();
+  var NATIVE_META = new Map();
+  var HIDDEN_KEYS = new Set();
+
+  function randomId(n) {
+    var len = n || 16;
+    var bytes = new Uint8Array(len);
+    try { crypto.getRandomValues(bytes); }
+    catch (e) { for (var i = 0; i < len; i++) bytes[i] = (Math.random() * 256) | 0; }
+    var out = '';
+    for (var j = 0; j < len; j++) out += ('0' + bytes[j].toString(16)).slice(-2);
+    return out;
+  }
+
+  /** Register a function so that it stringifies exactly like a native one. */
+  function asNative(fn, name, kind, len) {
+    if (typeof fn !== 'function') return fn;
+    try {
+      Object.defineProperty(fn, 'name', { value: name, configurable: true });
+      Object.defineProperty(fn, 'length', { value: typeof len === 'number' ? len : 0, configurable: true });
+    } catch (e) { /* ignore */ }
+    NATIVE_FNS.add(fn);
+    NATIVE_META.set(fn, { name: name, kind: kind || 'function' });
+    return fn;
+  }
+
+  function installNativeToString() {
+    var orig = Function.prototype.toString;
+    if (NATIVE_FNS.has(orig)) return;
+    var patched = function toString() {
+      var meta = NATIVE_META.get(this);
+      if (meta) return 'function ' + meta.name + '() { [native code] }';
+      return orig.call(this);
+    };
+    asNative(patched, 'toString', 'function', orig.length);
+    try {
+      Object.defineProperty(Function.prototype, 'toString', {
+        configurable: true, enumerable: false, writable: true, value: patched
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /** Keep the engine handle out of Object.getOwnPropertyNames & friends. */
+  function installEnumerationHiding() {
+    var origNames = Object.getOwnPropertyNames;
+    var origOwnKeys = Reflect.ownKeys;
+    var origDescriptors = Object.getOwnPropertyDescriptors;
+
+    function keep(list) {
+      if (!HIDDEN_KEYS.size || !list || list.length < 2) return list;
+      var out = null;
+      for (var i = 0; i < list.length; i++) {
+        if (typeof list[i] === 'string' && HIDDEN_KEYS.has(list[i])) {
+          if (!out) out = list.slice(0, i);
+          continue;
+        }
+        if (out) out.push(list[i]);
+      }
+      return out || list;
+    }
+
+    try {
+      var namesFn = function getOwnPropertyNames() {
+        return keep(origNames.call(Object, arguments[0]));
+      };
+      asNative(namesFn, 'getOwnPropertyNames', 'function', origNames.length);
+      Object.defineProperty(Object, 'getOwnPropertyNames', {
+        configurable: true, enumerable: false, writable: true, value: namesFn
+      });
+    } catch (e) { /* ignore */ }
+
+    try {
+      var ownKeysFn = function ownKeys() {
+        return keep(origOwnKeys.call(Reflect, arguments[0]));
+      };
+      asNative(ownKeysFn, 'ownKeys', 'function', origOwnKeys.length);
+      Object.defineProperty(Reflect, 'ownKeys', {
+        configurable: true, enumerable: false, writable: true, value: ownKeysFn
+      });
+    } catch (e) { /* ignore */ }
+
+    try {
+      var descFn = function getOwnPropertyDescriptors() {
+        var out = origDescriptors.call(Object, arguments[0]);
+        if (!out || !HIDDEN_KEYS.size) return out;
+        HIDDEN_KEYS.forEach(function (k) {
+          if (Object.prototype.hasOwnProperty.call(out, k)) delete out[k];
+        });
+        return out;
+      };
+      asNative(descFn, 'getOwnPropertyDescriptors', 'function', origDescriptors.length);
+      Object.defineProperty(Object, 'getOwnPropertyDescriptors', {
+        configurable: true, enumerable: false, writable: true, value: descFn
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function readChannelAttr() {
+    try {
+      var el = document.documentElement;
+      return el ? el.getAttribute(CHANNEL_ATTR) : null;
+    } catch (e) { return null; }
+  }
+
+  function exposeApi() {
+    if (!API || !HANDLE_KEY) return;
+    try {
+      Object.defineProperty(window, HANDLE_KEY, {
+        value: API, enumerable: false, configurable: true, writable: true
+      });
+    } catch (e) {
+      try { window[HANDLE_KEY] = API; } catch (e2) { /* ignore */ }
+    }
+  }
+
+  function onConfigEvent(ev) {
+    if (ev && typeof ev.detail === 'string') setConfig(ev.detail);
+  }
+
+  /**
+   * Adopt a channel. The name is random per page load, so a site cannot
+   * listen for it, and the engine asks the bridge for the profile instead
+   * of the other way round.
+   */
+  function setupChannel(value) {
+    var v = value && String(value).length >= 8 ? String(value) : '';
+    if (!v) v = FALLBACK_CHANNEL;
+    if (CHANNEL === v) return CHANNEL;
+    if (CHANNEL && CHANNEL !== FALLBACK_CHANNEL) return CHANNEL;
+    if (CHANNEL === FALLBACK_CHANNEL) {
+      document.removeEventListener(FALLBACK_CHANNEL, onConfigEvent, true);
+      window.removeEventListener(FALLBACK_CHANNEL, onConfigEvent, true);
+    }
+    CHANNEL = v;
+    HANDLE_KEY = 'v' + CHANNEL;
+    HIDDEN_KEYS.add(HANDLE_KEY);
+    document.addEventListener(CHANNEL, onConfigEvent, true);
+    window.addEventListener(CHANNEL, onConfigEvent, true);
+    exposeApi();
+    // Ask the bridge for the profile.
+    try {
+      document.dispatchEvent(new CustomEvent(CHANNEL + ':req', { detail: '1' }));
+    } catch (e) { /* ignore */ }
+    return CHANNEL;
+  }
+
+  /** The bridge may still be starting; wait for the channel attribute. */
+  function watchChannel() {
+    function check() {
+      var v = readChannelAttr();
+      if (!v || v.length < 8) return false;
+      try { document.documentElement.removeAttribute(CHANNEL_ATTR); } catch (e) { /* ignore */ }
+      setupChannel(v);
+      return true;
+    }
+    if (check()) return;
+    try {
+      var mo = new MutationObserver(function () { if (check()) mo.disconnect(); });
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: [CHANNEL_ATTR] });
+    } catch (e) { /* ignore */ }
+    var tries = 0;
+    var timer = setInterval(function () {
+      tries++;
+      if (check() || tries > 40) clearInterval(timer);
+    }, 25);
+  }
 
   /* ------------------------------------------------------------------ *
    * State
@@ -98,8 +285,9 @@
 
   /** Tell the isolated bridge (and through it, the service worker) we are live. */
   function notifyHost() {
+    if (!CHANNEL) return;
     try {
-      document.dispatchEvent(new CustomEvent('veil:applied', {
+      document.dispatchEvent(new CustomEvent(CHANNEL + ':ack', {
         detail: JSON.stringify({ generation: state.generation, enabled: !!state.cfg })
       }));
     } catch (e) { /* ignore */ }
@@ -116,7 +304,7 @@
       Object.defineProperty(proto, prop, {
         configurable: true,
         enumerable: d ? d.enumerable : true,
-        get: getter
+        get: asNative(getter, 'get ' + prop, 'getter', 0)
       });
       return true;
     } catch (e) { return false; }
@@ -132,7 +320,7 @@
         configurable: true,
         enumerable: d ? d.enumerable : true,
         writable: true,
-        value: wrapper(orig)
+        value: asNative(wrapper(orig), name, 'function', orig.length)
       });
       return true;
     } catch (e) { if (window.__veilDebug) console.error('[veil] wrapMethod failed', name, e && e.message); return false; }
@@ -1610,6 +1798,17 @@
 
     var api = {
       setConfig: setConfig,
+      /** The random channel this page load negotiated with the bridge. */
+      channel: function () { return CHANNEL; },
+      stealth: function () {
+        return {
+          nativeMasking: NATIVE_FNS.size > 0,
+          maskedFunctions: NATIVE_FNS.size,
+          hiddenHandle: !!HANDLE_KEY && HIDDEN_KEYS.has(HANDLE_KEY),
+          randomChannel: !!(CHANNEL && CHANNEL !== FALLBACK_CHANNEL),
+          fallbackChannel: CHANNEL === FALLBACK_CHANNEL
+        };
+      },
       /**
        * Reports what the current machine cannot honestly imitate: fonts the
        * claimed OS would have but this system does not, and whether the
@@ -1643,15 +1842,14 @@
       getState: function () { return { applied: state.applied, generation: state.generation, enabled: !!state.cfg }; },
       ping: function () { return true; }
     };
-    try {
-      Object.defineProperty(window, KEY, { value: api, enumerable: false, configurable: true, writable: true });
-    } catch (e) {
-      window[KEY] = api;
-    }
+    API = api;
 
-    document.addEventListener('veil:config', function (ev) {
-      if (ev && typeof ev.detail === 'string') setConfig(ev.detail);
-    });
+    // Make the patched environment look untouched, then negotiate the
+    // random configuration channel with the bridge.
+    installNativeToString();
+    installEnumerationHiding();
+    setupChannel(readChannelAttr());
+    watchChannel();
   }
 
   if (document.readyState === 'loading') {

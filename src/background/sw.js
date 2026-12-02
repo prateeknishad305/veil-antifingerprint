@@ -16,7 +16,8 @@ import {
   syncProfile,
   randomProfile,
   matchCurrentDevice,
-  serializeBrands
+  serializeBrands,
+  engineFor
 } from '../lib/profiles.js';
 
 const api = typeof browser !== 'undefined' && browser.runtime ? browser : chrome;
@@ -28,10 +29,100 @@ let cache = {
   enabled: true,
   profile: PRESETS[0],
   siteMap: {},
-  generation: Date.now()
+  generation: Date.now(),
+  managed: null,
+  locked: false
 };
 
 const stats = { appliedTabs: 0, lastApplied: 0 };
+
+const AUDIT_KEY = 'veilAudit';
+const AUDIT_LIMIT = 500;
+
+/**
+ * Local audit trail. Nothing is ever sent off the machine: the log lives
+ * in extension storage and is exported by the user.
+ */
+async function audit(type, detail) {
+  try {
+    const items = await storageGet([AUDIT_KEY]);
+    const log = Array.isArray(items[AUDIT_KEY]) ? items[AUDIT_KEY].slice() : [];
+    log.push({ t: Date.now(), type: String(type), detail: detail === undefined ? null : detail });
+    while (log.length > AUDIT_LIMIT) log.shift();
+    await storageSet({ [AUDIT_KEY]: log });
+  } catch (e) { /* ignore */ }
+}
+
+/**
+ * An administrator can lock the extension down through the managed
+ * storage area (Chrome enterprise policy, Firefox policies.json).
+ */
+async function loadManaged() {
+  try {
+    if (!api.storage || !api.storage.managed) return null;
+    const items = await new Promise((resolve) => {
+      try {
+        const r = api.storage.managed.get(null, (res) => resolve(res || {}));
+        if (r && typeof r.then === 'function') r.then(resolve).catch(() => resolve({}));
+      } catch (e) { resolve({}); }
+    });
+    return items && items.veilManaged ? items.veilManaged : null;
+  } catch (e) { return null; }
+}
+
+/** The engine family of the browser that is actually running. */
+function detectRealEngine() {
+  const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+  if (/Firefox\/|Gecko\/20100101/.test(ua)) return 'gecko';
+  if (/Edg\/|OPR\/|Chrome\/|Chromium\//.test(ua)) return 'blink';
+  if (/Safari\//.test(ua)) return 'webkit';
+  return 'unknown';
+}
+
+/**
+ * What a network scanner can still see, stated honestly.
+ */
+function exposureReport() {
+  const p = cache.profile || {};
+  const claimed = engineFor(p.browser);
+  const real = detectRealEngine();
+  const mismatch = real !== 'unknown' && claimed !== real;
+  const proxy = p.proxy || {};
+  const proxyOn = !!(proxy.enabled && proxy.host);
+  const notes = [];
+
+  if (mismatch) {
+    notes.push('The profile claims a ' + claimed + ' browser while this browser is ' + real +
+      '. The TLS/ALPN handshake belongs to the real engine and no extension can rewrite it, ' +
+      'so a network scanner sees the contradiction. Claim the browser you actually run.');
+  }
+  if (!proxyOn) {
+    notes.push('No proxy is configured: the real IP address reaches every site.');
+  } else if (proxy.scheme === 'socks5') {
+    notes.push('SOCKS5: the proxy resolves the host names, so there is no DNS leak.');
+  } else {
+    notes.push('HTTP proxy: the proxy sees every host name; HTTPS itself stays end-to-end encrypted.');
+  }
+  notes.push('The Alt-Svc header is stripped, so the browser never upgrades an origin to HTTP/3: one transport, one TLS story.');
+  notes.push('The TLS certificate and the TCP/IP stack (TTL, window size) still belong to the real machine.');
+
+  return {
+    claimedEngine: claimed,
+    realEngine: real,
+    engineMismatch: mismatch,
+    quicDisabled: true,
+    proxy: {
+      enabled: proxyOn,
+      scheme: proxy.scheme || null,
+      host: proxy.host || null,
+      port: proxy.port || null,
+      dnsViaProxy: proxyOn && proxy.scheme === 'socks5'
+    },
+    managed: !!cache.managed,
+    locked: !!cache.locked,
+    notes
+  };
+}
 
 /* ------------------------------------------------------------------ *
  * Storage helpers
@@ -60,6 +151,15 @@ function storageSet(items) {
 
 async function loadCache() {
   const items = await storageGet([STORAGE.enabled, STORAGE.profile, STORAGE.siteMap]);
+  const managed = await loadManaged();
+  cache.managed = managed || null;
+  cache.locked = !!(managed && managed.lockdown);
+  if (managed && managed.profile && managed.profile.ua) {
+    cache.profile = managed.profile;
+    cache.enabled = managed.enabled !== false;
+    cache.siteMap = items[STORAGE.siteMap] || {};
+    return cache;
+  }
   cache.enabled = items[STORAGE.enabled] !== false;
   cache.profile = items[STORAGE.profile] || PRESETS[0];
   cache.siteMap = items[STORAGE.siteMap] || {};
@@ -68,10 +168,17 @@ async function loadCache() {
 }
 
 async function saveProfile(profile, extra = {}) {
+  if (cache.locked) {
+    await audit('blocked', 'profile change refused: the extension is managed by policy');
+    return cache.generation;
+  }
   cache.profile = profile;
   cache.generation = Date.now();
   await storageSet({ [STORAGE.profile]: profile, [STORAGE.enabled]: cache.enabled, ...extra });
   await applyEverything();
+  await audit('profile', {
+    id: profile.id, name: profile.name, browser: profile.browser, os: profile.os
+  });
   return cache.generation;
 }
 
@@ -218,7 +325,14 @@ async function applyHeaderRules(profile) {
     rules.push({
       id: DNR_RULE_ID,
       priority: 1,
-      action: { type: 'modifyHeaders', requestHeaders },
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders,
+        // Alt-Svc is how a site tells the browser "come back over HTTP/3".
+        // HTTP/3 runs on QUIC, which has its own TLS fingerprint and can
+        // travel around an HTTP proxy, so the advertisement is removed.
+        responseHeaders: [{ header: 'alt-svc', operation: 'remove' }]
+      },
       condition: {
         // '*' matches every URL the extension has host permission for.
         // ('||http' would only match hosts literally starting with "http".)
@@ -321,6 +435,7 @@ async function applyProxy(profile) {
       });
       stats.proxy = { enabled: false, mode: 'direct' };
       stats.lastError = '';
+      await audit('proxy', { enabled: false });
       return { ok: true, cleared: true };
     } catch (e) {
       stats.lastError = 'Proxy: ' + String(e && e.message);
@@ -366,11 +481,13 @@ async function applyProxy(profile) {
     }
     stats.proxy = { enabled: true, scheme, host, port, bypass };
     stats.lastError = '';
+    await audit('proxy', { enabled: true, scheme, host, port });
     return { ok: true, cleared: false, scheme, host, port };
   } catch (e) {
     console.warn('[Veil] proxy failed:', e && e.message);
     stats.lastError = 'Proxy: ' + String(e && e.message);
     stats.proxy = { enabled: false, error: stats.lastError };
+    await audit('proxy-error', stats.lastError);
     return { ok: false, error: stats.lastError };
   }
 }
@@ -408,63 +525,33 @@ async function applyPrivacy(profile) {
 /* ------------------------------------------------------------------ *
  * Delivery of the profile into pages
  * ------------------------------------------------------------------ */
-/** Self-contained function executed inside the page's MAIN world. */
-function applyConfigInPage(json) {
-  try {
-    const engine = window[Symbol.for('veil.engine')];
-    if (engine && typeof engine.setConfig === 'function') {
-      engine.setConfig(json);
-      return 'engine';
-    }
-  } catch (e) { /* ignore */ }
-  try {
-    document.dispatchEvent(new CustomEvent('veil:config', { detail: json }));
-    return 'event';
-  } catch (e) { /* ignore */ }
-  return 'failed';
-}
-
-async function injectIntoFrame(tabId, frameId, hostname) {
-  const payload = JSON.stringify(buildConfig(hostname));
-  const target = frameId === undefined
-    ? { tabId, allFrames: true }
-    : { tabId, frameIds: [frameId] };
-  try {
-    await api.scripting.executeScript({
-      target,
-      world: 'MAIN',
-      func: applyConfigInPage,
-      args: [payload],
-      injectImmediately: true
-    });
-    return true;
-  } catch (e) {
-    // Firefox < 128 does not know `injectImmediately`; retry without it.
-    try {
-      await api.scripting.executeScript({
-        target,
-        world: 'MAIN',
-        func: applyConfigInPage,
-        args: [payload]
-      });
-      return true;
-    } catch (e2) {
-      return false;
-    }
-  }
-}
-
+/**
+ * Tell every open page to re-read its profile.
+ *
+ * The worker never injects anything into a page's world: the bridge in
+ * each frame asks the worker for the profile of its own host, so
+ * per-site overrides keep working and nothing is written into the page
+ * from the outside.
+ */
 async function pushToAllTabs() {
   let tabs = [];
   try {
     tabs = await new Promise((resolve) => api.tabs.query({}, (t) => resolve(t || [])));
-  } catch (e) {
-    tabs = [];
-  }
+  } catch (e) { tabs = []; }
   await Promise.all(
     tabs
       .filter((t) => t.id && /^https?:/.test(t.url || ''))
-      .map((t) => injectIntoFrame(t.id, undefined, safeHost(t.url)))
+      .map((t) => new Promise((resolve) => {
+        // NOTE: chrome.runtime.sendMessage never reaches content scripts -
+        // only chrome.tabs.sendMessage does. That was the reason a profile
+        // switch updated the request headers but not the page.
+        try {
+          api.tabs.sendMessage(t.id, { type: 'veil:refresh' }, () => {
+            void api.tabs.lastError;
+            resolve();
+          });
+        } catch (e) { resolve(); }
+      }))
   );
 }
 
@@ -480,6 +567,29 @@ async function applyEverything() {
   await applyProxy(cache.profile);
   await applyPrivacy(cache.profile);
   await pushToAllTabs();
+  await publishStatus();
+}
+
+/**
+ * A small, machine-readable snapshot of the worker's state. The options
+ * page and the test harness read it from storage.
+ */
+async function publishStatus() {
+  try {
+    await storageSet({
+      veilStatus: {
+        at: Date.now(),
+        enabled: cache.enabled !== false,
+        appliedTabs: stats.appliedTabs,
+        lastApplied: stats.lastApplied,
+        altSvcStripped: true,
+        proxy: stats.proxy || null,
+        exposure: exposureReport(),
+        managed: !!cache.managed,
+        locked: !!cache.locked
+      }
+    });
+  } catch (e) { /* ignore */ }
 }
 
 /* ------------------------------------------------------------------ *
@@ -550,15 +660,9 @@ api.storage.onChanged.addListener(async (changes, area) => {
   }
 });
 
-// Earliest possible delivery: right after a navigation commits, before the
-// page's own scripts run.
-if (api.webNavigation && api.webNavigation.onCommitted) {
-  api.webNavigation.onCommitted.addListener(async (details) => {
-    if (details.frameId !== 0) return;
-    await loadCache();
-    await injectIntoFrame(details.tabId, 0, details.url);
-  });
-}
+// Delivery happens in the page itself: the bridge content script runs at
+// document_start, negotiates a random channel with the engine and asks
+// for the profile. The worker is never injected into a page.
 
 api.tabs.onRemoved.addListener(() => { stats.appliedTabs = 0; });
 
@@ -582,6 +686,10 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Keep the message port open: the answers below are sent after an await,
+  // and Chrome closes the port as soon as a listener returns without
+  // returning true. Without this the pages fell back to reading the
+  // storage directly and the worker never heard back from anyone.
   (async () => {
     switch (msg && msg.type) {
       case 'veil:configFor': {
@@ -593,6 +701,28 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         stats.appliedTabs += 1;
         stats.lastApplied = Date.now();
         sendResponse({ ok: true });
+        await publishStatus();
+        break;
+      }
+      case 'veil:exposure': {
+        await loadCache();
+        sendResponse(exposureReport());
+        break;
+      }
+      case 'veil:audit': {
+        const items = await storageGet([AUDIT_KEY]);
+        const entries = Array.isArray(items[AUDIT_KEY]) ? items[AUDIT_KEY] : [];
+        sendResponse({ entries, limit: AUDIT_LIMIT });
+        break;
+      }
+      case 'veil:auditClear': {
+        await storageSet({ [AUDIT_KEY]: [] });
+        sendResponse({ ok: true });
+        break;
+      }
+      case 'veil:managed': {
+        await loadCache();
+        sendResponse({ managed: cache.managed || null, locked: !!cache.locked });
         break;
       }
       case 'veil:getState': {
@@ -605,15 +735,24 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           generation: cache.generation,
           proxy: stats.proxy || null,
           effectiveProxy: await readEffectiveProxy(),
+          exposure: exposureReport(),
+          managed: cache.managed || null,
+          locked: !!cache.locked,
           stats
         });
         break;
       }
       case 'veil:setEnabled': {
+        if (cache.locked) {
+          await audit('blocked', 'enable/disable refused: the extension is managed by policy');
+          sendResponse({ ok: false, locked: true });
+          break;
+        }
         cache.enabled = !!msg.enabled;
         cache.generation = Date.now();
         await storageSet({ [STORAGE.enabled]: cache.enabled });
         await applyEverything();
+        await audit('enabled', { enabled: cache.enabled });
         sendResponse({ ok: true, enabled: cache.enabled });
         break;
       }

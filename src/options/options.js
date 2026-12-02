@@ -469,6 +469,125 @@ async function refreshStatus() {
   if (!state) return;
   enabled = state.enabled;
   renderStatus(state);
+  await refreshPosture();
+  await refreshAudit();
+}
+
+/* ------------------------------------------------------------------ *
+ * Security posture and audit log
+ * ------------------------------------------------------------------ */
+function summarizeDetail(detail) {
+  if (detail === null || detail === undefined) return '';
+  if (typeof detail === 'string') return detail.slice(0, 120);
+  try { return JSON.stringify(detail).slice(0, 120); } catch (e) { return ''; }
+}
+
+function renderPosture(exposure) {
+  const host = el('postureList');
+  host.innerHTML = '';
+  const fix = el('btnMatchReal');
+  if (!exposure) {
+    el('postureSummary').textContent = 'the service worker did not answer';
+    fix.hidden = true;
+    return;
+  }
+  const head = document.createElement('li');
+  head.className = exposure.engineMismatch ? 'warn' : 'ok';
+  head.textContent = exposure.engineMismatch
+    ? 'Engine mismatch - the profile claims ' + exposure.claimedEngine +
+      ', this browser is ' + exposure.realEngine
+    : 'Engine consistent - ' + exposure.realEngine + ' everywhere';
+  host.appendChild(head);
+  (exposure.notes || []).forEach((n) => {
+    const li = document.createElement('li');
+    li.textContent = n;
+    host.appendChild(li);
+  });
+  el('postureSummary').textContent = exposure.engineMismatch
+    ? 'a network scanner can see the contradiction'
+    : 'network fingerprint agrees with the claimed browser';
+  fix.hidden = !exposure.engineMismatch;
+}
+
+function renderAudit(entries) {
+  const host = el('auditList');
+  host.innerHTML = '';
+  if (!entries || !entries.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.style.padding = '12px';
+    p.textContent = 'No entries yet.';
+    host.appendChild(p);
+    return;
+  }
+  entries.slice().reverse().forEach((e) => {
+    const row = document.createElement('div');
+    row.className = 'auditrow';
+    const detail = summarizeDetail(e.detail);
+    row.textContent = new Date(e.t).toLocaleString() + ' · ' + e.type + (detail ? ' · ' + detail : '');
+    host.appendChild(row);
+  });
+}
+
+function downloadFile(name, text, mime) {
+  const blob = new Blob([text], { type: mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function refreshPosture() {
+  const exposure = await send({ type: 'veil:exposure' });
+  renderPosture(exposure);
+  const managed = await send({ type: 'veil:managed' });
+  const banner = el('managedBanner');
+  if (managed && managed.locked) {
+    banner.style.display = 'block';
+    banner.textContent = 'Managed by your administrator: the profile and these settings are enforced by policy.';
+  } else {
+    banner.style.display = 'none';
+  }
+}
+
+async function refreshAudit() {
+  const res = await send({ type: 'veil:audit' });
+  renderAudit(res && res.entries);
+}
+
+function bindPosture() {
+  el('btnRefreshPosture').addEventListener('click', () => { refreshPosture(); });
+  el('btnMatchReal').addEventListener('click', async () => {
+    const res = await send({ type: 'veil:matchDevice' });
+    if (res && res.ok) {
+      await refreshStatus();
+      await refreshPosture();
+      toast('The profile now claims this browser');
+    }
+  });
+  el('btnAuditJson').addEventListener('click', async () => {
+    const res = await send({ type: 'veil:audit' });
+    downloadFile('veil-audit-' + Date.now() + '.json',
+      JSON.stringify((res && res.entries) || [], null, 2), 'application/json');
+  });
+  el('btnAuditCsv').addEventListener('click', async () => {
+    const res = await send({ type: 'veil:audit' });
+    const rows = [['time', 'type', 'detail']];
+    ((res && res.entries) || []).forEach((e) => {
+      rows.push([new Date(e.t).toISOString(), e.type, summarizeDetail(e.detail)]);
+    });
+    const csv = rows.map((r) => r.map((c) => '"' + String(c).replace(/"/g, '""') + '"').join(',')).join('\n');
+    downloadFile('veil-audit-' + Date.now() + '.csv', csv, 'text/csv');
+  });
+  el('btnAuditClear').addEventListener('click', async () => {
+    await send({ type: 'veil:auditClear' });
+    await refreshAudit();
+    toast('Audit log cleared');
+  });
 }
 
 (async function init() {
@@ -492,5 +611,8 @@ async function refreshStatus() {
   renderStatus(state);
   renderResults();
   bindInputs();
+  bindPosture();
+  await refreshPosture();
+  await refreshAudit();
   el('saveState').textContent = 'Saved';
 })();

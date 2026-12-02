@@ -11,13 +11,14 @@
   },
   "permissions": [
     "storage",
-    "scripting",
     "proxy",
     "declarativeNetRequest",
     "privacy",
-    "webNavigation",
     "contextMenus"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
   "host_permissions": [
     "<all_urls>"
   ],

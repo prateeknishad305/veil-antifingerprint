@@ -33,6 +33,7 @@
       <button class="btn" id="btnApply">Apply now</button>
     </div>
     <div class="statuserror" id="statusError"></div>
+    <div class="statuserror" id="managedBanner" style="display:none"></div>
     <div class="proxystate" id="proxyState">proxy: not configured</div>
     <div class="proxystate" id="consistency">consistency: —</div>
 
@@ -196,6 +197,28 @@
         <label>Canvas noise strength (0 = off)<input type="number" id="canvasStrength" min="0" max="8" /></label>
         <label>WebGL vendor<input type="text" id="glVendor" /></label>
         <label class="span2">WebGL renderer<input type="text" id="glRenderer" /></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Security posture</h2>
+      <div class="proxystate" id="postureSummary">checking…</div>
+      <ul class="posture" id="postureList"></ul>
+      <div class="catrow">
+        <button class="btn" id="btnMatchReal" hidden>Claim the browser I actually run</button>
+        <button class="btn ghost" id="btnRefreshPosture">Re-check</button>
+      </div>
+      <p class="hint">A network scanner reads the TLS handshake of the browser that is really running. Claiming a different engine is the one contradiction no extension can hide — this panel names it.</p>
+    </section>
+
+    <section class="card">
+      <h2>Audit log</h2>
+      <p class="hint">Every profile change, proxy change and refusal. Kept on this machine only, never uploaded.</p>
+      <div class="audit" id="auditList"></div>
+      <div class="catrow">
+        <button class="btn ghost" id="btnAuditJson">Export JSON</button>
+        <button class="btn ghost" id="btnAuditCsv">Export CSV</button>
+        <button class="btn ghost" id="btnAuditClear">Clear</button>
       </div>
     </section>
 

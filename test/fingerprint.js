@@ -11,6 +11,10 @@
   const tbody = document.querySelector('#out tbody');
   const report = {};
 
+  // Extension pages get no content scripts, so this page plays the part of
+  // the bridge: it negotiates a channel with the engine.
+  const CHANNEL = 'veil' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+
   /* ---------------------------------------------------------------- *
    * helpers
    * ---------------------------------------------------------------- */
@@ -140,7 +144,7 @@
             generation: Date.now()
           };
           // read the handle fresh: the engine may have loaded just now
-          const engine = window[Symbol.for('veil.engine')];
+          const engine = window['v' + CHANNEL];
           if (engine && typeof engine.setConfig === 'function') {
             engine.setConfig(JSON.stringify(cfg));
             finish(true);
@@ -152,9 +156,11 @@
         }
       };
 
-      if (window[Symbol.for('veil.engine')]) { run(); return; }
+      if (window['v' + CHANNEL]) { run(); return; }
 
-      // load the MAIN-world engine into this extension page
+      // Hand the channel to the engine the way the bridge does, then load
+      // the MAIN-world engine into this extension page.
+      try { document.documentElement.setAttribute('data-vc', CHANNEL); } catch (e) { /* ignore */ }
       const s = document.createElement('script');
       s.src = '../src/content/spoof.js';
       s.onload = () => run();
