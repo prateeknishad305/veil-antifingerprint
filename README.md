@@ -25,6 +25,8 @@ Prebuilt, ready-to-load bundles are committed in this repository:
 
 | File | Size | SHA-256 (first 16) |
 |---|---|---|
+| [`release/veil-chrome-1.2.0.zip`](release/veil-chrome-1.2.0.zip) | 638 KB | `2dd83868ee81422a` |
+| [`release/veil-firefox-1.2.0.zip`](release/veil-firefox-1.2.0.zip) | 638 KB | `57bc480c920be1df` |
 | [`release/veil-chrome-1.1.0.zip`](release/veil-chrome-1.1.0.zip) | 637 KB | `345e654f30cfe7fb` |
 | [`release/veil-firefox-1.1.0.zip`](release/veil-firefox-1.1.0.zip) | 637 KB | `dd5a44789c534883` |
 | [`release/veil-chrome-1.0.0.zip`](release/veil-chrome-1.0.0.zip) | 622 KB | `76a62cd39c8549ff` |
@@ -34,10 +36,11 @@ Full checksums are in [`release/SHA256SUMS`](release/SHA256SUMS) — verify with
 `sha256sum -c release/SHA256SUMS` after downloading. A per-file manifest of
 both bundles is in [`release/MANIFEST.json`](release/MANIFEST.json).
 
-> **1.1.0 is the current release**: the device-identity layer (section 9) plus
+> **1.2.0 is the current release**: the device-identity layer (section 9),
 > the enterprise posture layer — stealth, managed policy, audit trail, and an
-> honest report of what a network scanner can still see. The 1.0.0 bundles are
-> kept for reference.
+> honest report of what a network scanner can still see — plus guarded identity
+> rotation and the remaining device signals. The older bundles are kept for
+> reference.
 
 The Chrome bundle can be loaded unpacked (extract, then *Load unpacked* /
 *Load temporary add-on*) or uploaded to the Chrome Web Store as-is.
@@ -120,6 +123,16 @@ Screen metrics that are not in the source data are derived per device class
 | Every patched function's source code | masked as `[native code]` | JS |
 | The extension's own handle and event names | random per page load, hidden from enumeration | JS |
 | Profile changes, proxy changes, refusals | written to a local audit trail | Local |
+| Pointer & hover (`(pointer: coarse)`, `(hover: none)`) | follows the claimed device class | JS |
+| Calendar & numbering system (`gregory`, `latn`) | constant, never the real locale's | JS |
+| Visual viewport zoom, page offsets | normalised | JS |
+| `Notification.permission` | never "granted" | JS |
+| Connected gamepads, XR sessions | reported as none | JS |
+| `mediaCapabilities` codec support | flattened to what the claimed device reports | JS |
+| A second monitor (`screen.isExtended`) | reported as none | JS |
+| Browser vendor globals (`navigator.brave`, `window.opera`) | removed unless claimed | JS |
+| DNS prefetch & preconnect | switched off, so no resolver leak next to the proxy | Browser |
+| `Accept-CH`, `Critical-CH`, `NEL`, `Report-To` | stripped from responses | HTTP |
 | `window.chrome`, `navigator.webdriver` | removed / hidden | JS |
 | **IP address** | routed through the proxy you configure | Network |
 | Per-site profiles | right-click menu / popup | – |
@@ -178,6 +191,34 @@ be exported as JSON or CSV from the options page.
 visible: whether the claimed browser engine matches the one really running,
 whether a proxy is configured, how DNS is resolved, and what a network
 scanner cannot be fooled about.
+
+---
+
+## Identity rotation
+
+One profile for every tab is a single point of failure: the same device
+shows up on every site. Veil can hand out several identities and switch
+between them, **guarded by design**:
+
+| Mode | What it does |
+|---|---|
+| Off | one identity everywhere (the default) |
+| Per tab | every tab gets its own identity from the pool |
+| Per site | every host gets its own identity |
+| Interval | all identities rotate every N minutes |
+
+The guard rails: **pinned sites always keep the main profile**, the mode can
+be switched off completely, an administrator's managed policy overrides
+everything, and every switch is written to the audit trail. A tab that wears
+another identity also gets its own request headers — the user agent and the
+client hints on the wire follow the tab, not just the page.
+
+The identities are ordinary profiles: add the current one, add a preset, or
+pick a device from the catalogue.
+
+What it does **not** change: the IP address is still one per proxy, the TLS
+fingerprint is still the real engine's, and a site that ties a session to a
+cookie will still see one session.
 
 ---
 
@@ -336,9 +377,9 @@ fingerprint of the real browser, and the fact that a real person is typing.
 ## Verify it
 
 ```bash
-node scripts/verify-engine.mjs      # -> 38/38   engine behaviour + stealth in Chromium
-node scripts/verify-extension.mjs   # -> 47/47   the real extension, JS + wire + proxy + policy
-node scripts/verify-ui.mjs          # -> 12/12   options page + fingerprint report page
+node scripts/verify-engine.mjs      # -> 48/48   engine behaviour + stealth in Chromium
+node scripts/verify-extension.mjs   # -> 52/52   the real extension, JS + wire + proxy + policy + rotation
+node scripts/verify-ui.mjs          # -> 14/14   options page + fingerprint report page
 node scripts/release-manifest.mjs   # -> release/MANIFEST.json (sha256 per file)
 node scripts/echo-server.js 8787    # see the headers your browser really sends
 ```

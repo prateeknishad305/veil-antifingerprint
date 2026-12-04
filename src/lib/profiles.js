@@ -20,7 +20,9 @@ export const STORAGE = {
   profile: 'veilProfile',
   custom: 'veilCustomProfiles',
   siteMap: 'veilSiteMap',
-  stats: 'veilStats'
+  stats: 'veilStats',
+  identities: 'veilIdentities',
+  rotation: 'veilRotation'
 };
 
 export const DEFAULT_FLAGS = {
@@ -69,6 +71,26 @@ export const DEFAULT_APPEARANCE = {
 };
 
 export const DEFAULT_POSTURE = { type: 'continuous', orientation: '', angle: 0 };
+
+/**
+ * Input capabilities. A phone reports a coarse pointer and no hover, a
+ * desktop the other way round - a mismatch is one media query away from
+ * giving the device class away.
+ */
+export const DEFAULT_INPUT = {
+  pointer: 'fine',
+  anyPointer: 'fine',
+  hover: 'hover',
+  anyHover: 'hover',
+  gamepad: false,
+  xr: false,
+  extendedDisplay: false
+};
+
+export const DEFAULT_INTL = {
+  calendar: 'gregory',
+  numberingSystem: 'latn'
+};
 
 export const DEFAULT_MOTION = {
   orientation: { alpha: 0, beta: 0, gamma: 0, absolute: true },
@@ -365,6 +387,7 @@ export function emptyProfile(overrides = {}) {
     appearance: { ...DEFAULT_APPEARANCE },
     posture: { ...DEFAULT_POSTURE },
     motion: { ...DEFAULT_MOTION },
+    intl: { ...DEFAULT_INTL },
     speech: { enabled: false, voices: WINDOWS_VOICES.slice() },
     storage: { enabled: false, quota: 29991273664, usage: 131047424 },
     seed: 20240617,
@@ -444,6 +467,13 @@ export function syncProfile(profile) {
   if (!p.posture.orientation) p.posture.orientation = p.mobile ? 'portrait-primary' : 'landscape-primary';
   if (typeof p.posture.angle !== 'number') p.posture.angle = 0;
   p.motion = { ...DEFAULT_MOTION, ...(p.motion || {}) };
+
+  // The pointer and the hover capability follow the device class.
+  const inputDefaults = p.mobile
+    ? { pointer: 'coarse', anyPointer: 'coarse', hover: 'none', anyHover: 'none' }
+    : { pointer: 'fine', anyPointer: 'fine', hover: 'hover', anyHover: 'hover' };
+  p.input = { ...inputDefaults, ...(p.input || {}) };
+  p.intl = { ...DEFAULT_INTL, ...(p.intl || {}) };
 
   // The form-factor hint has to agree with the user agent.
   p.uaData.formFactors = p.deviceKind === 'tablet' ? ['Tablet'] : (p.mobile ? ['Mobile'] : ['Desktop']);

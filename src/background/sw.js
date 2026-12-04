@@ -31,8 +31,15 @@ let cache = {
   siteMap: {},
   generation: Date.now(),
   managed: null,
-  locked: false
+  locked: false,
+  identities: [],
+  rotation: { mode: 'off', intervalMinutes: 30, pinned: [] }
 };
+
+/** Which identity each tab is currently wearing. */
+const tabIdentities = new Map();
+const tabIdentityProfiles = new Map();
+let lastRotationAt = Date.now();
 
 const stats = { appliedTabs: 0, lastApplied: 0 };
 
@@ -150,7 +157,14 @@ function storageSet(items) {
 }
 
 async function loadCache() {
-  const items = await storageGet([STORAGE.enabled, STORAGE.profile, STORAGE.siteMap]);
+  const items = await storageGet([
+    STORAGE.enabled, STORAGE.profile, STORAGE.siteMap, STORAGE.identities, STORAGE.rotation
+  ]);
+  cache.identities = Array.isArray(items[STORAGE.identities]) ? items[STORAGE.identities] : [];
+  cache.rotation = Object.assign(
+    { mode: 'off', intervalMinutes: 30, pinned: [] },
+    items[STORAGE.rotation] || {}
+  );
   const managed = await loadManaged();
   cache.managed = managed || null;
   cache.locked = !!(managed && managed.lockdown);
@@ -200,11 +214,73 @@ function profileForHost(hostname) {
   return cache.profile;
 }
 
-function buildConfig(hostname) {
+/**
+ * Pick the identity a tab wears.
+ *
+ * Guarded by design: a pinned site always keeps the main profile, the
+ * mode can be switched off completely, and every switch is written to
+ * the audit trail.
+ */
+function pickIdentity(baseProfile, hostname, tabId) {
+  const rot = cache.rotation || { mode: 'off' };
+  const pool = Array.isArray(cache.identities) ? cache.identities : [];
+  if (!rot.mode || rot.mode === 'off' || !pool.length) return baseProfile;
+
+  const host = String(hostname || '').toLowerCase();
+  const pinned = Array.isArray(rot.pinned) ? rot.pinned : [];
+  for (const domain of pinned) {
+    if (!domain) continue;
+    if (host === domain || host.endsWith('.' + domain)) return baseProfile;
+  }
+
+  function randomIdentity() {
+    const p = pool[Math.floor(Math.random() * pool.length)];
+    return p && p.ua ? p : baseProfile;
+  }
+
+  if (rot.mode === 'perTab') {
+    if (!tabIdentityProfiles.has(tabId)) {
+      const chosen = randomIdentity();
+      tabIdentityProfiles.set(tabId, chosen);
+      tabIdentities.set(tabId, 'tab:' + tabId);
+      audit('identity', { mode: 'perTab', tabId, identity: chosen.name });
+    }
+    return tabIdentityProfiles.get(tabId) || baseProfile;
+  }
+
+  if (rot.mode === 'perSite') {
+    const key = 'site:' + host;
+    if (tabIdentities.get(tabId) !== key) {
+      const chosen = randomIdentity();
+      tabIdentities.set(tabId, key);
+      tabIdentityProfiles.set(tabId, chosen);
+      audit('identity', { mode: 'perSite', host, identity: chosen.name });
+    }
+    return tabIdentityProfiles.get(tabId) || baseProfile;
+  }
+
+  if (rot.mode === 'interval') {
+    const minutes = Math.max(1, Number(rot.intervalMinutes) || 30);
+    if (Date.now() - lastRotationAt > minutes * 60000) {
+      lastRotationAt = Date.now();
+      tabIdentities.clear();
+      tabIdentityProfiles.clear();
+      const chosen = randomIdentity();
+      tabIdentityProfiles.set(tabId, chosen);
+      audit('identity', { mode: 'interval', identity: chosen.name });
+    }
+    return tabIdentityProfiles.get(tabId) || baseProfile;
+  }
+
+  return baseProfile;
+}
+
+function buildConfig(hostname, tabId) {
   const profile = profileForHost(hostname);
+  const identity = pickIdentity(profile, hostname, tabId);
   return {
     enabled: cache.enabled !== false,
-    profile,
+    profile: identity,
     generation: cache.generation
   };
 }
@@ -213,6 +289,13 @@ function buildConfig(hostname) {
  * Network layer: request headers via declarativeNetRequest
  * ------------------------------------------------------------------ */
 const DNR_RULE_ID = 1;
+const DNR_TAB_RULE_BASE = 500000;
+
+const DNR_RESOURCE_TYPES = [
+  'main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
+  'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'other',
+  'webtransport', 'webbundle'
+];
 
 function headerRules(profile) {
   const p = profile;
@@ -318,6 +401,51 @@ function headerRules(profile) {
   return requestHeaders;
 }
 
+/**
+ * A tab that wears a different identity needs its own header rule, scoped
+ * by tab id. Rules with a higher priority win over the default one.
+ */
+async function applyTabHeaderRule(tabId, profile) {
+  if (!tabId || !profile) return;
+  const ruleId = DNR_TAB_RULE_BASE + tabId;
+  const requestHeaders = headerRules(profile);
+  if (!requestHeaders.length) return;
+  try {
+    await new Promise((resolve, reject) => {
+      // NOTE: a rule that is scoped to a tab is only allowed in the
+      // session rule set - Chrome rejects "tabIds" in a dynamic rule.
+      api.declarativeNetRequest.updateSessionRules(
+        {
+          removeRuleIds: [ruleId],
+          addRules: [{
+            id: ruleId,
+            priority: 2,
+            action: { type: 'modifyHeaders', requestHeaders },
+            condition: { urlFilter: '*', tabIds: [tabId], resourceTypes: DNR_RESOURCE_TYPES }
+          }]
+        },
+        () => {
+          const err = api.declarativeNetRequest.lastError;
+          if (err) reject(new Error(err.message));
+          else resolve();
+        }
+      );
+    });
+  } catch (e) { console.warn('[Veil] tab rule failed:', e && e.message); }
+}
+
+async function clearTabHeaderRule(tabId) {
+  if (!tabId) return;
+  try {
+    await new Promise((resolve) => {
+      api.declarativeNetRequest.updateSessionRules(
+        { removeRuleIds: [DNR_TAB_RULE_BASE + tabId] },
+        () => { void api.declarativeNetRequest.lastError; resolve(); }
+      );
+    });
+  } catch (e) { /* ignore */ }
+}
+
 async function applyHeaderRules(profile) {
   const requestHeaders = headerRules(profile);
   const rules = [];
@@ -328,20 +456,25 @@ async function applyHeaderRules(profile) {
       action: {
         type: 'modifyHeaders',
         requestHeaders,
-        // Alt-Svc is how a site tells the browser "come back over HTTP/3".
-        // HTTP/3 runs on QUIC, which has its own TLS fingerprint and can
-        // travel around an HTTP proxy, so the advertisement is removed.
-        responseHeaders: [{ header: 'alt-svc', operation: 'remove' }]
+        responseHeaders: [
+          // Alt-Svc is how a site tells the browser "come back over HTTP/3".
+          // HTTP/3 runs on QUIC, which has its own TLS fingerprint and can
+          // travel around an HTTP proxy, so the advertisement is removed.
+          { header: 'alt-svc', operation: 'remove' },
+          // The server may not ask for more client hints than we control.
+          { header: 'accept-ch', operation: 'remove' },
+          { header: 'critical-ch', operation: 'remove' },
+          // Network error reports would be sent to a third party.
+          { header: 'nel', operation: 'remove' },
+          { header: 'report-to', operation: 'remove' },
+          { header: 'reporting-endpoints', operation: 'remove' }
+        ]
       },
       condition: {
         // '*' matches every URL the extension has host permission for.
         // ('||http' would only match hosts literally starting with "http".)
         urlFilter: '*',
-        resourceTypes: [
-          'main_frame', 'sub_frame', 'stylesheet', 'script', 'image', 'font', 'object',
-          'xmlhttprequest', 'ping', 'csp_report', 'media', 'websocket', 'other',
-          'webtransport', 'webbundle'
-        ]
+        resourceTypes: DNR_RESOURCE_TYPES
       }
     });
   }
@@ -509,6 +642,16 @@ async function applyPrivacy(profile) {
     }
   } catch (e) { /* ignore */ }
 
+  // DNS prefetch and preconnect resolve host names outside the proxy.
+  try {
+    if (api.privacy && api.privacy.network && api.privacy.network.networkPredictionEnabled) {
+      await new Promise((resolve) => {
+        api.privacy.network.networkPredictionEnabled.set({ value: false }, () => resolve());
+      });
+      stats.dnsPrefetchOff = true;
+    }
+  } catch (e) { /* not available in this browser */ }
+
   try {
     if (api.contentSettings && api.contentSettings.geolocation) {
       const spoofGeo = !!(profile && profile.flags && profile.flags.spoofGeo && profile.geolocation && profile.geolocation.enabled);
@@ -654,7 +797,17 @@ api.storage.onChanged.addListener(async (changes, area) => {
   if (changes[STORAGE.profile]) cache.profile = changes[STORAGE.profile].newValue || cache.profile;
   if (changes[STORAGE.enabled]) cache.enabled = changes[STORAGE.enabled].newValue !== false;
   if (changes[STORAGE.siteMap]) cache.siteMap = changes[STORAGE.siteMap].newValue || {};
-  if (changes[STORAGE.profile] || changes[STORAGE.enabled] || changes[STORAGE.siteMap]) {
+  if (changes[STORAGE.identities]) cache.identities = changes[STORAGE.identities].newValue || [];
+  if (changes[STORAGE.rotation]) {
+    cache.rotation = Object.assign(
+      { mode: 'off', intervalMinutes: 30, pinned: [] },
+      changes[STORAGE.rotation].newValue || {}
+    );
+    tabIdentities.clear();
+    tabIdentityProfiles.clear();
+  }
+  if (changes[STORAGE.profile] || changes[STORAGE.enabled] || changes[STORAGE.siteMap] ||
+      changes[STORAGE.identities] || changes[STORAGE.rotation]) {
     cache.generation = Date.now();
     await applyEverything();
   }
@@ -664,7 +817,12 @@ api.storage.onChanged.addListener(async (changes, area) => {
 // document_start, negotiates a random channel with the engine and asks
 // for the profile. The worker is never injected into a page.
 
-api.tabs.onRemoved.addListener(() => { stats.appliedTabs = 0; });
+api.tabs.onRemoved.addListener(async (tabId) => {
+  stats.appliedTabs = 0;
+  tabIdentities.delete(tabId);
+  tabIdentityProfiles.delete(tabId);
+  await clearTabHeaderRule(tabId);
+});
 
 api.contextMenus.onClicked.addListener(async (info, tab) => {
   const id = info.menuItemId;
@@ -694,7 +852,13 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     switch (msg && msg.type) {
       case 'veil:configFor': {
         await loadCache();
-        sendResponse(buildConfig(msg.hostname));
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        const cfg = buildConfig(msg.hostname, tabId);
+        // A tab that wears another identity needs its own header rule.
+        if (tabId && cfg.profile && cfg.profile.id !== cache.profile.id) {
+          await applyTabHeaderRule(tabId, cfg.profile);
+        }
+        sendResponse(cfg);
         break;
       }
       case 'veil:applied': {
@@ -707,6 +871,52 @@ api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       case 'veil:exposure': {
         await loadCache();
         sendResponse(exposureReport());
+        break;
+      }
+      case 'veil:rotation': {
+        await loadCache();
+        sendResponse({
+          rotation: cache.rotation,
+          identities: (cache.identities || []).map((p) => ({
+            id: p.id, name: p.name, browser: p.browser, os: p.os, model: p.model || ''
+          }))
+        });
+        break;
+      }
+      case 'veil:rotation:set': {
+        if (cache.locked) { sendResponse({ ok: false, locked: true }); break; }
+        cache.rotation = {
+          mode: String((msg.rotation && msg.rotation.mode) || 'off'),
+          intervalMinutes: Math.max(1, Number(msg.rotation && msg.rotation.intervalMinutes) || 30),
+          pinned: Array.isArray(msg.rotation && msg.rotation.pinned) ? msg.rotation.pinned : []
+        };
+        tabIdentities.clear();
+        tabIdentityProfiles.clear();
+        lastRotationAt = Date.now();
+        await storageSet({ [STORAGE.rotation]: cache.rotation });
+        await audit('rotation', cache.rotation);
+        await applyEverything();
+        sendResponse({ ok: true, rotation: cache.rotation });
+        break;
+      }
+      case 'veil:identities:add': {
+        if (cache.locked) { sendResponse({ ok: false, locked: true }); break; }
+        const incoming = msg.profile && msg.profile.ua ? msg.profile : null;
+        if (!incoming) { sendResponse({ ok: false }); break; }
+        const list = Array.isArray(cache.identities) ? cache.identities.slice() : [];
+        if (!list.find((x) => x.id === incoming.id)) list.push(incoming);
+        cache.identities = list;
+        await storageSet({ [STORAGE.identities]: list });
+        await audit('identity-added', { id: incoming.id, name: incoming.name });
+        sendResponse({ ok: true, count: list.length });
+        break;
+      }
+      case 'veil:identities:remove': {
+        if (cache.locked) { sendResponse({ ok: false, locked: true }); break; }
+        cache.identities = (cache.identities || []).filter((x) => x.id !== msg.id);
+        await storageSet({ [STORAGE.identities]: cache.identities });
+        await audit('identity-removed', { id: msg.id });
+        sendResponse({ ok: true, count: cache.identities.length });
         break;
       }
       case 'veil:audit': {

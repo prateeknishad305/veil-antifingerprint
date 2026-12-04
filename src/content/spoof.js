@@ -239,7 +239,8 @@
         width: screen.width, height: screen.height,
         availWidth: screen.availWidth, availHeight: screen.availHeight,
         availTop: screen.availTop, availLeft: screen.availLeft,
-        colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth
+        colorDepth: screen.colorDepth, pixelDepth: screen.pixelDepth,
+        isExtended: !!screen.isExtended
       },
       devicePixelRatio: window.devicePixelRatio,
       outerWidth: window.outerWidth, outerHeight: window.outerHeight,
@@ -1401,12 +1402,23 @@
       var p = P();
       var q = String(query || '').toLowerCase();
       var feature = null;
+      var value = null;
       for (var i = 0; i < APPEARANCE_FEATURES.length; i++) {
         if (q.indexOf(APPEARANCE_FEATURES[i]) !== -1) { feature = APPEARANCE_FEATURES[i]; break; }
       }
-      if (!feature) return null;
-
-      var value = appearanceValue(p, feature);
+      if (feature) {
+        value = appearanceValue(p, feature);
+      } else {
+        for (var j = 0; j < INPUT_FEATURES.length; j++) {
+          // "(pointer-events: none)" must not be mistaken for "(pointer: ...)"
+          if (new RegExp('\\(\\s*' + INPUT_FEATURES[j] + '\\s*[:)]').test(q)) {
+            feature = INPUT_FEATURES[j];
+            break;
+          }
+        }
+        if (!feature) return null;
+        value = inputValue(p, feature);
+      }
       var re = new RegExp('\\(\\s*' + feature + '\\s*:\\s*([a-z-]+)\\s*\\)');
       var m = q.match(re);
       var wanted = m ? m[1] : null;
@@ -1764,6 +1776,166 @@
   }
 
   /* ------------------------------------------------------------------ *
+   * Remaining device signals
+   *
+   * Everything here is a signal that a scripted scanner can read but
+   * that the obvious overrides do not touch: a phone that still claims a
+   * fine pointer, an Arabic locale that still reports the gregorian
+   * calendar, a second monitor, a connected gamepad, an XR headset.
+   * ------------------------------------------------------------------ */
+
+  var INPUT_FEATURES = ['any-pointer', 'pointer', 'any-hover', 'hover'];
+
+  function inputValue(p, feature) {
+    var input = (p && p.input) || {};
+    if (feature === 'pointer') return input.pointer || 'fine';
+    if (feature === 'any-pointer') return input.anyPointer || input.pointer || 'fine';
+    if (feature === 'hover') return input.hover || 'hover';
+    if (feature === 'any-hover') return input.anyHover || input.hover || 'hover';
+    return 'no-preference';
+  }
+
+  /**
+   * The visual viewport. The width and height stay tied to the real
+   * viewport - a claimed screen that does not match window.innerWidth
+   * would be a contradiction - but the zoom state is normalised.
+   */
+  function installViewport() {
+    if (!window.VisualViewport || !VisualViewport.prototype) return;
+    var VP = VisualViewport.prototype;
+    patch(VP, 'scale', function () { return 1; });
+    patch(VP, 'offsetLeft', function () { return 0; });
+    patch(VP, 'offsetTop', function () { return 0; });
+    patch(VP, 'pageLeft', function () { return 0; });
+    patch(VP, 'pageTop', function () { return 0; });
+  }
+
+  /**
+   * The calendar and the numbering system. A profile that claims
+   * de-DE but reports "islamic-umalqura" or "arab" gives the region away.
+   */
+  function installIntlExtras() {
+    function decorate(out) {
+      var p = P();
+      if (!p || !p.flags.spoofTimezone || !p.intl) return out;
+      if (p.intl.calendar) out.calendar = p.intl.calendar;
+      if (p.intl.numberingSystem) out.numberingSystem = p.intl.numberingSystem;
+      return out;
+    }
+    try {
+      var dtfProto = RealDTF.prototype;
+      var origDtf = dtfProto.resolvedOptions;
+      dtfProto.resolvedOptions = asNative(function () {
+        return decorate(origDtf.apply(this, arguments));
+      }, 'resolvedOptions', 'function', origDtf.length);
+    } catch (e) { /* ignore */ }
+    try {
+      var nfProto = Intl.NumberFormat.prototype;
+      var origNf = nfProto.resolvedOptions;
+      nfProto.resolvedOptions = asNative(function () {
+        return decorate(origNf.apply(this, arguments));
+      }, 'resolvedOptions', 'function', origNf.length);
+    } catch (e) { /* ignore */ }
+  }
+
+  /** Notification.permission is "granted" only on a profile that has been used. */
+  function installNotifications() {
+    if (!window.Notification) return;
+    try {
+      var desc = Object.getOwnPropertyDescriptor(Notification, 'permission');
+      if (!desc || desc.configurable === false) return;
+      Object.defineProperty(Notification, 'permission', {
+        configurable: true,
+        enumerable: desc.enumerable,
+        get: asNative(function () {
+          var p = P();
+          if (p && p.flags.spoofPermissionState) return 'default';
+          return desc.get ? desc.get.call(Notification) : 'default';
+        }, 'get permission', 'getter', 0)
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  /** A connected controller is a hardware signal, and there is rarely one. */
+  function installGamepads() {
+    wrapMethod(Navigator.prototype, 'getGamepads', function (orig) {
+      return function () {
+        var p = P();
+        if (p && p.flags.spoofHardware && p.input && !p.input.gamepad) return [];
+        return orig.apply(this, arguments);
+      };
+    });
+    try {
+      window.addEventListener('gamepadconnected', function (ev) {
+        var p = P();
+        if (p && p.flags.spoofHardware && p.input && !p.input.gamepad) {
+          try { ev.stopImmediatePropagation(); } catch (e) { /* ignore */ }
+        }
+      }, true);
+    } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * mediaCapabilities reports which codecs the real GPU can decode, which
+   * contradicts a spoofed renderer. The answer is flattened to what a
+   * current device reports.
+   */
+  function installMediaCapabilities() {
+    if (!window.MediaCapabilities || !MediaCapabilities.prototype) return;
+    var MP = MediaCapabilities.prototype;
+    var plain = { supported: true, smooth: true, powerEfficient: true };
+    function answer(orig) {
+      return function () {
+        var p = P();
+        if (p && p.flags.spoofHardware) {
+          return Promise.resolve({ supported: plain.supported, smooth: plain.smooth, powerEfficient: plain.powerEfficient });
+        }
+        return orig.apply(this, arguments);
+      };
+    }
+    wrapMethod(MP, 'decodingInfo', function (orig) { return answer(orig); });
+    wrapMethod(MP, 'encodingInfo', function (orig) { return answer(orig); });
+  }
+
+  /** A second monitor is a strong hint about the machine. */
+  function installDisplay() {
+    if (!window.Screen || !Screen.prototype) return;
+    patch(Screen.prototype, 'isExtended', function () {
+      var p = P();
+      if (p && p.flags.spoofScreen && p.input) return !!p.input.extendedDisplay;
+      return REAL.screen.isExtended;
+    });
+  }
+
+  /** An XR headset would be obvious in the user agent anyway. */
+  function installXR() {
+    if (!window.XRSystem || !XRSystem.prototype) return;
+    wrapMethod(XRSystem.prototype, 'isSessionSupported', function (orig) {
+      return function () {
+        var p = P();
+        if (p && p.flags.spoofHardware && p.input && !p.input.xr) return Promise.resolve(false);
+        return orig.apply(this, arguments);
+      };
+    });
+  }
+
+  /**
+   * Globals that only exist in a specific browser. Brave's navigator.brave
+   * or Opera's window.opera give the real vendor away in one line.
+   */
+  var VENDOR_GLOBALS = ['brave', 'opera', 'samsung', 'duckduckgo', 'vivaldi', 'yandex', 'coccoc'];
+
+  function installVendorGlobals() {
+    var p = P();
+    if (!p || !p.flags.spoofUA) return;
+    VENDOR_GLOBALS.forEach(function (name) {
+      if (name === p.browser) return;
+      try { if (name in navigator) delete navigator[name]; } catch (e) { /* ignore */ }
+      try { if (window[name]) delete window[name]; } catch (e) { /* ignore */ }
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
    * Boot
    * ------------------------------------------------------------------ */
   function boot() {
@@ -1795,6 +1967,14 @@
     installMotion();
     installPermissions();
     installAuthenticator();
+    installViewport();
+    installIntlExtras();
+    installNotifications();
+    installGamepads();
+    installMediaCapabilities();
+    installDisplay();
+    installXR();
+    installVendorGlobals();
 
     var api = {
       setConfig: setConfig,
