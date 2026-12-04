@@ -35,7 +35,11 @@ const server = createServer((req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/html',
     // a site advertising HTTP/3: the extension has to strip this
-    'Alt-Svc': 'h3=":443"; ma=3600'
+    'Alt-Svc': 'h3=":443"; ma=3600',
+    // and asking for more client hints, plus error reporting to a third party
+    'Accept-CH': 'Sec-CH-UA-Arch, Sec-CH-UA-Model',
+    'NEL': '{"report_to":"example.com"}',
+    'Report-To': '{"group":"example.com"}'
   });
   res.end('<!doctype html><title>veil test</title><body>hello</body>');
 });
@@ -93,6 +97,9 @@ page.on('pageerror', (e) => errors.push('page: ' + e.message));
 await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'load' });
 await page.waitForTimeout(900);
 
+/* --- the profile the extension started with (the default preset) --- */
+const defaultProfile = await worker.evaluate(async () => (await chrome.storage.local.get(['veilProfile'])).veilProfile);
+
 /* --- the JavaScript view --- */
 const jsView = await page.evaluate(async () => ({
   ua: navigator.userAgent,
@@ -116,13 +123,28 @@ const jsView = await page.evaluate(async () => ({
 /* --- what the worker knows: engine ack, audit trail, exposure report --- */
 const workerState = await worker.evaluate(async () => {
   const items = await chrome.storage.local.get(['veilStatus', 'veilAudit']);
-  return { status: items.veilStatus || null, audit: items.veilAudit || [] };
+  const dnsPrefetch = await new Promise((resolve) => {
+    try {
+      chrome.privacy.network.networkPredictionEnabled.get({}, (v) => resolve(v));
+    } catch (e) { resolve('unsupported'); }
+  });
+  return { status: items.veilStatus || null, audit: items.veilAudit || [], dnsPrefetch };
 });
 
 // The Alt-Svc header must not reach the page.
 const altSvc = await page.evaluate(async () => {
   const r = await fetch('/');
   return r.headers.get('alt-svc');
+});
+
+// ... and neither must the hint requests or the error reporting headers.
+const stripped = await page.evaluate(async () => {
+  const r = await fetch('/');
+  return {
+    acceptCh: r.headers.get('accept-ch'),
+    nel: r.headers.get('nel'),
+    reportTo: r.headers.get('report-to')
+  };
 });
 
 /* --- the wire view: fetch from inside the page so DNR rewrites the request --- */
@@ -247,6 +269,44 @@ const afterDisable = await page.evaluate(() => ({
   tz: Intl.DateTimeFormat().resolvedOptions().timeZone
 }));
 
+/* --- identity rotation: a tab can wear another identity --- */
+await worker.evaluate(async (payload) => {
+  await chrome.storage.local.set({
+    veilEnabled: true,
+    veilProfile: payload.main,
+    veilIdentities: [payload.identity],
+    veilRotation: { mode: 'perTab', intervalMinutes: 30, pinned: [] }
+  });
+}, { identity: macProfile, main: defaultProfile });
+await page.waitForTimeout(700);
+
+const tab2 = await context.newPage();
+await tab2.goto(`http://127.0.0.1:${port}/`);
+await tab2.waitForTimeout(1500);
+const rotatedUa = await tab2.evaluate(() => navigator.userAgent);
+const rotatedWire = await tab2.evaluate(async () => (await fetch('/headers')).text());
+
+/* --- a pinned site always keeps the main identity --- */
+await worker.evaluate(async () => {
+  await chrome.storage.local.set({
+    veilRotation: { mode: 'perTab', intervalMinutes: 30, pinned: ['127.0.0.1'] }
+  });
+});
+await page.waitForTimeout(700);
+const tab3 = await context.newPage();
+await tab3.goto(`http://127.0.0.1:${port}/`);
+await tab3.waitForTimeout(1500);
+const pinnedUa = await tab3.evaluate(() => navigator.userAgent);
+
+await worker.evaluate(async () => {
+  await chrome.storage.local.set({
+    veilIdentities: [],
+    veilRotation: { mode: 'off', intervalMinutes: 30, pinned: [] }
+  });
+});
+await tab2.close();
+await tab3.close();
+
 await context.close();
 server.close();
 proxy.close();
@@ -265,9 +325,14 @@ check('extension loaded (service worker)', !!extensionId, extensionId);
 check('no runtime errors', errors.length === 0, errors.join(' | '));
 check('engine reported in from the page', !!(workerState.status && workerState.status.appliedTabs > 0), JSON.stringify(workerState.status && workerState.status.appliedTabs));
 check('Alt-Svc stripped (no HTTP/3 upgrade)', altSvc === null, String(altSvc));
+check('client-hint requests stripped', stripped.acceptCh === null && stripped.nel === null && stripped.reportTo === null, JSON.stringify(stripped));
 check('audit trail records activity', workerState.audit.length > 0, JSON.stringify(workerState.audit.slice(-2)));
 check('exposure report: engine matches the real one', !!(workerState.status && workerState.status.exposure && workerState.status.exposure.engineMismatch === false), JSON.stringify(workerState.status && workerState.status.exposure));
 check('exposure report names the IP leak', !!(workerState.status && workerState.status.exposure.notes.some((n) => /real IP/i.test(n))), JSON.stringify(workerState.status && workerState.status.exposure.notes));
+check('DNS prefetch disabled', workerState.dnsPrefetch === false || (workerState.dnsPrefetch && workerState.dnsPrefetch.value === false), JSON.stringify(workerState.dnsPrefetch));
+check('rotated tab wears another identity', rotatedUa === macProfile.ua, rotatedUa);
+check('rotated identity reaches the wire', rotatedWire.includes('Macintosh'), rotatedWire.split('\n').find((l) => l.toLowerCase().startsWith('user-agent')) || 'not seen');
+check('pinned site keeps the main identity', pinnedUa === presetUA, pinnedUa);
 check('navigator.userAgent spoofed', jsView.ua === presetUA, jsView.ua);
 check('navigator.platform spoofed', jsView.platform === 'Win32', jsView.platform);
 check('navigator.vendor spoofed', jsView.vendor === 'Google Inc.', jsView.vendor);

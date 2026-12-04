@@ -70,7 +70,17 @@ const ui = await opts.evaluate(() => {
     names: boxes.map((b) => b.dataset.flag),
     posture: { count: items.length, first: items[0] || '', all: items.join(' | '), summary: summary ? summary.textContent : '' },
     audit: { count: auditRows.length, first: auditRows[0] || '' },
-    managedBanner: banner ? banner.style.display : 'missing'
+    managedBanner: banner ? banner.style.display : 'missing',
+    rotation: (() => {
+      const mode = document.getElementById('rotMode');
+      return {
+        hasMode: !!mode,
+        mode: mode ? mode.value : '',
+        hasIdentList: !!document.getElementById('identList'),
+        identRows: document.querySelectorAll('#identList .auditrow').length,
+        hasPin: !!document.getElementById('pinHost')
+      };
+    })()
   };
 });
 
@@ -118,6 +128,8 @@ check('security posture rendered', ui.posture.count >= 2, JSON.stringify(ui.post
 check('posture names the IP exposure', /real IP/i.test(ui.posture.all), ui.posture.all);
 check('audit log rendered', ui.audit.count >= 1, JSON.stringify(ui.audit));
 check('no policy banner when unmanaged', ui.managedBanner === 'none' || ui.managedBanner === '', ui.managedBanner);
+check('identity rotation panel rendered', ui.rotation.hasMode && ui.rotation.hasIdentList && ui.rotation.hasPin, JSON.stringify(ui.rotation));
+check('rotation defaults to off', ui.rotation.mode === 'off', ui.rotation.mode);
 
 let failed = 0;
 for (const c of checks) {

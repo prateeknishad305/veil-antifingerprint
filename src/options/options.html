@@ -212,6 +212,34 @@
     </section>
 
     <section class="card">
+      <h2>Identity rotation</h2>
+      <p class="hint">Give different tabs or different sites a different identity. Pinned sites always keep the main profile, and every switch is written to the audit log.</p>
+      <div class="grid">
+        <label>Mode
+          <select id="rotMode">
+            <option value="off">Off — one identity everywhere</option>
+            <option value="perTab">Per tab — every tab gets its own identity</option>
+            <option value="perSite">Per site — every host gets its own identity</option>
+            <option value="interval">Interval — rotate every N minutes</option>
+          </select>
+        </label>
+        <label>Rotate every (minutes)<input type="number" id="rotInterval" min="1" max="1440" /></label>
+      </div>
+      <h3 class="subhead">Identities</h3>
+      <div class="audit" id="identList"></div>
+      <div class="catrow">
+        <button class="btn ghost" id="btnAddIdentity">Add the current profile</button>
+        <select id="identityPreset"><option value="">add a preset…</option></select>
+      </div>
+      <h3 class="subhead">Pinned sites</h3>
+      <div class="audit" id="pinList"></div>
+      <div class="catrow">
+        <input type="text" id="pinHost" placeholder="example.com" />
+        <button class="btn ghost" id="btnPin">Pin this site</button>
+      </div>
+    </section>
+
+    <section class="card">
       <h2>Audit log</h2>
       <p class="hint">Every profile change, proxy change and refusal. Kept on this machine only, never uploaded.</p>
       <div class="audit" id="auditList"></div>

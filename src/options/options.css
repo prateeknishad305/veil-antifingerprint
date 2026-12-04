@@ -197,3 +197,8 @@ code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-siz
   font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--muted);
 }
 .auditrow:last-child { border-bottom: 0; }
+.auditrow .btn { margin-left: 10px; padding: 2px 8px; font-size: 11px; }
+.subhead {
+  margin: 16px 0 8px; font-size: 12px; text-transform: uppercase;
+  letter-spacing: 0.08em; color: var(--muted); font-weight: 600;
+}

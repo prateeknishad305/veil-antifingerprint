@@ -214,6 +214,32 @@ const after = await page.evaluate(async (ch) => {
         return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
       } catch (e) { return 'ERR ' + e.message; }
     })(),
+    pointer: {
+      coarse: window.matchMedia('(pointer: coarse)').matches,
+      fine: window.matchMedia('(pointer: fine)').matches,
+      anyCoarse: window.matchMedia('(any-pointer: coarse)').matches,
+      hover: window.matchMedia('(hover: hover)').matches,
+      none: window.matchMedia('(hover: none)').matches,
+      unrelated: window.matchMedia('(pointer-events: none)').matches
+    },
+    intl: {
+      calendar: Intl.DateTimeFormat().resolvedOptions().calendar,
+      numbering: Intl.NumberFormat().resolvedOptions().numberingSystem,
+      locale: Intl.DateTimeFormat().resolvedOptions().locale
+    },
+    viewport: window.visualViewport
+      ? { scale: window.visualViewport.scale, offsetLeft: window.visualViewport.offsetLeft }
+      : null,
+    notification: window.Notification ? Notification.permission : 'absent',
+    gamepads: navigator.getGamepads ? navigator.getGamepads().length : 'absent',
+    mediaCapabilities: await (async () => {
+      try {
+        if (!navigator.mediaCapabilities) return 'absent';
+        const d = await navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { width: 640, height: 480, bitrate: 1000, framerate: 30 } });
+        return d;
+      } catch (e) { return 'ERR ' + e.message; }
+    })(),
+    extended: screen.isExtended,
     stealth: {
       uaGetter: Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.toString(),
       uaGetterName: Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent').get.name,
@@ -236,6 +262,8 @@ await page.evaluate((cfg) => {
 }, { channel: CHANNEL, config: { enabled: true, profile: androidProfile, generation: 2 } });
 
 const mobile = await page.evaluate(() => ({
+  coarse: window.matchMedia('(pointer: coarse)').matches,
+  noHover: window.matchMedia('(hover: none)').matches,
   posturePresent: 'devicePosture' in navigator,
   postureType: navigator.devicePosture ? navigator.devicePosture.type : null,
   orientationType: screen.orientation ? screen.orientation.type : null,
@@ -297,12 +325,22 @@ check('paired device methods patched', after.stealth.usbPatched === true && afte
 check('platform authenticator hidden', after.authenticator === false, String(after.authenticator));
 check('phone profile exposes devicePosture', mobile.posturePresent === true && mobile.postureType === 'continuous', JSON.stringify(mobile));
 check('phone profile is portrait', mobile.orientationType === 'portrait-primary' && mobile.orientationAngle === 0, JSON.stringify(mobile));
+check('phone profile reports a coarse pointer', mobile.coarse === true && mobile.noHover === true, JSON.stringify(mobile));
 check('patched getter looks native', after.stealth.uaGetter === 'function get userAgent() { [native code] }', after.stealth.uaGetter);
 check('getter is named like a native one', after.stealth.uaGetterName === 'get userAgent', after.stealth.uaGetterName);
 check('Function.prototype.toString looks native', after.stealth.fnToString === 'function toString() { [native code] }', after.stealth.fnToString);
 check('engine handle hidden from enumeration', after.stealth.handleInNames === false && after.stealth.handleInOwnKeys === false, JSON.stringify(after.stealth));
 check('no "veil" globals on the page', after.stealth.veilGlobals.length === 0, after.stealth.veilGlobals.join(', '));
 check('configuration channel is the random one', after.stealth.channel === CHANNEL, String(after.stealth.channel));
+check('pointer reports a mouse on a desktop profile', after.pointer.coarse === false && after.pointer.fine === true && after.pointer.anyCoarse === false, JSON.stringify(after.pointer));
+check('hover reports a mouse on a desktop profile', after.pointer.hover === true && after.pointer.none === false, JSON.stringify(after.pointer));
+check('unrelated media queries still pass through', after.pointer.unrelated === false, JSON.stringify(after.pointer));
+check('calendar and numbering system constant', after.intl.calendar === 'gregory' && after.intl.numbering === 'latn', JSON.stringify(after.intl));
+check('viewport zoom normalised', !after.viewport || after.viewport.scale === 1, JSON.stringify(after.viewport));
+check('notification permission not granted', after.notification === 'default' || after.notification === 'absent', String(after.notification));
+check('no gamepad', after.gamepads === 0 || after.gamepads === 'absent', String(after.gamepads));
+check('media capabilities flattened', after.mediaCapabilities === 'absent' || after.mediaCapabilities.supported === true, JSON.stringify(after.mediaCapabilities));
+check('single display', after.extended === false, String(after.extended));
 
 let failed = 0;
 for (const c of checks) {

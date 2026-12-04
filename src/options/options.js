@@ -541,6 +541,120 @@ function downloadFile(name, text, mime) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+/* ------------------------------------------------------------------ *
+ * Identity rotation
+ * ------------------------------------------------------------------ */
+let rotation = { mode: 'off', intervalMinutes: 30, pinned: [] };
+let identities = [];
+
+function renderIdentities() {
+  const host = el('identList');
+  host.innerHTML = '';
+  if (!identities.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.style.padding = '12px';
+    p.textContent = 'No identities yet. Add one to enable rotation.';
+    host.appendChild(p);
+    return;
+  }
+  identities.forEach((id) => {
+    const row = document.createElement('div');
+    row.className = 'auditrow';
+    row.textContent = id.name + ' · ' + id.browser + '/' + id.os + (id.model ? ' · ' + id.model : '');
+    const btn = document.createElement('button');
+    btn.className = 'btn ghost';
+    btn.textContent = 'remove';
+    btn.addEventListener('click', async () => {
+      await send({ type: 'veil:identities:remove', id: id.id });
+      await refreshRotation();
+    });
+    row.appendChild(btn);
+    host.appendChild(row);
+  });
+}
+
+function renderPins() {
+  const host = el('pinList');
+  host.innerHTML = '';
+  const pinned = rotation.pinned || [];
+  if (!pinned.length) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.style.padding = '12px';
+    p.textContent = 'No pinned sites.';
+    host.appendChild(p);
+    return;
+  }
+  pinned.forEach((domain) => {
+    const row = document.createElement('div');
+    row.className = 'auditrow';
+    row.textContent = domain;
+    const btn = document.createElement('button');
+    btn.className = 'btn ghost';
+    btn.textContent = 'unpin';
+    btn.addEventListener('click', async () => {
+      await saveRotation({ ...rotation, pinned: pinned.filter((x) => x !== domain) });
+    });
+    row.appendChild(btn);
+    host.appendChild(row);
+  });
+}
+
+async function saveRotation(next) {
+  const res = await send({ type: 'veil:rotation:set', rotation: next });
+  if (res && res.ok) {
+    rotation = res.rotation || rotation;
+    toast('Rotation updated');
+    await refreshRotation();
+    await refreshAudit();
+  }
+}
+
+async function refreshRotation() {
+  const res = await send({ type: 'veil:rotation' });
+  if (!res) return;
+  rotation = res.rotation || rotation;
+  identities = res.identities || [];
+  el('rotMode').value = rotation.mode || 'off';
+  el('rotInterval').value = rotation.intervalMinutes || 30;
+  renderIdentities();
+  renderPins();
+}
+
+function bindRotation() {
+  el('rotMode').addEventListener('change', () => {
+    saveRotation({ ...rotation, mode: el('rotMode').value });
+  });
+  el('rotInterval').addEventListener('change', () => {
+    saveRotation({ ...rotation, intervalMinutes: Number(el('rotInterval').value) || 30 });
+  });
+  el('btnAddIdentity').addEventListener('click', async () => {
+    await send({ type: 'veil:identities:add', profile });
+    await refreshRotation();
+    toast('Identity added');
+  });
+  el('identityPreset').addEventListener('change', async () => {
+    const id = el('identityPreset').value;
+    if (!id) return;
+    const preset = PRESETS.find((p) => p.id === id);
+    if (preset) {
+      await send({ type: 'veil:identities:add', profile: preset });
+      await refreshRotation();
+      toast('Identity added');
+    }
+    el('identityPreset').value = '';
+  });
+  el('btnPin').addEventListener('click', async () => {
+    const host = el('pinHost').value.trim().toLowerCase();
+    if (!host) return;
+    const pinned = (rotation.pinned || []).slice();
+    if (!pinned.includes(host)) pinned.push(host);
+    el('pinHost').value = '';
+    await saveRotation({ ...rotation, pinned });
+  });
+}
+
 async function refreshPosture() {
   const exposure = await send({ type: 'veil:exposure' });
   renderPosture(exposure);
@@ -612,7 +726,15 @@ function bindPosture() {
   renderResults();
   bindInputs();
   bindPosture();
+  bindRotation();
+  PRESETS.forEach((p) => {
+    const o = document.createElement('option');
+    o.value = p.id;
+    o.textContent = p.name;
+    el('identityPreset').appendChild(o);
+  });
   await refreshPosture();
   await refreshAudit();
+  await refreshRotation();
   el('saveState').textContent = 'Saved';
 })();
